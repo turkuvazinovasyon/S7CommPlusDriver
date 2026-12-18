@@ -1,3 +1,5 @@
+// Modified 2026-12-17 for the 2WinScada H1 build (SCD-506, 6.11.0-h1.2): a connect attempt abandoned on timeout or
+// cancellation is marked in the options so its worker thread cannot write the observed server certificate later.
 using Microsoft.Extensions.Logging;
 using S7CommPlusDriver.Alarming;
 using S7CommPlusDriver.ClientApi;
@@ -2053,7 +2055,20 @@ namespace S7CommPlusDriver
             var connectOperationTimeout = _options.SecurityMode == S7CommPlusSecurityMode.Auto
                 ? TimeSpan.FromTicks(_options.ConnectTimeout.Ticks * 2)
                 : _options.ConnectTimeout;
-            var error = await RunWithTimeoutAsync("Connect", () => _session.Connect(_options), connectOperationTimeout, cancellationToken).ConfigureAwait(false);
+            int error;
+            try
+            {
+                error = await RunWithTimeoutAsync("Connect", () => _session.Connect(_options), connectOperationTimeout, cancellationToken).ConfigureAwait(false);
+            }
+            catch (Exception)
+            {
+                // Timeout or cancellation (RunWithTimeoutAsync wraps the latter in S7CommPlusConnectionException) leaves the
+                // session running on its worker thread; keep its late result out of Options.ServerCertificate. A session
+                // that threw itself has finished; clearing its observation is harmless (only success or the rejection
+                // code, which are return values, give the value a meaning).
+                _options.AbandonServerCertificateAttempt();
+                throw;
+            }
             if (error != 0)
             {
                 var exception = CreateException("Connect", error);

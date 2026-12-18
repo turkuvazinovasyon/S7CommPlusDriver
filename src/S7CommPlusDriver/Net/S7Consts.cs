@@ -95,6 +95,10 @@ namespace S7CommPlusDriver
 		public const int errS7CommPlusDigestMismatch = 0x03100003;
 		public const int errS7CommPlusLegacyRequestTooLarge = 0x03100004;
 		public const int errS7CommPlusMetadataUnavailable = 0x03100005;
+		// Added 2026-12-17 for the 2WinScada H1 build (SCD-506, 6.11.0-h1.1): the TLS server certificate did not
+		// satisfy ServerCertificateSha256Pin / ServerCertificateValidator, or pinning was requested on a backend that
+		// cannot enforce it. Not transient: reconnecting to the same server does not change its certificate.
+		public const int errTlsServerCertificateRejected = 0x03100006;
 		//------------------------------------------------------------------------------
 		//        PARAMS LIST FOR COMPATIBILITY WITH Snap7.net.cs           
 		//------------------------------------------------------------------------------

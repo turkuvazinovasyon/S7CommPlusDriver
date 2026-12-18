@@ -10,6 +10,13 @@
  * it under the terms of the GNU Lesser General Public License as
  * published by the Free Software Foundation, either version 3 of the
  * License, or (at your option) any later version.
+ *
+ * Modified 2026-12-17 for the 2WinScada H1 build (SCD-506, 6.11.0-h1.1):
+ * TLS connects evaluate the server certificate policy inside the handshake,
+ * record the observed leaf certificate in the options, and Auto mode never
+ * falls back to legacy challenge after a certificate rejection.
+ * Changed 2026-12-17 for 6.11.0-h1.2 (review r1): the observed certificate is
+ * written attempt-scoped (BeginServerCertificateAttempt / Complete...).
  /****************************************************************************/
 #endregion
 
@@ -23,6 +30,7 @@ using System.Diagnostics;
 using System.Globalization;
 using S7CommPlusDriver.ClientApi;
 using S7CommPlusDriver.Internal;
+using S7CommPlusDriver.Tls;
 using System.Text.RegularExpressions;
 using Microsoft.Extensions.Logging;
 
@@ -1156,9 +1164,10 @@ namespace S7CommPlusDriver
                     return ConnectAndSetNegotiatedMode(options, S7CommPlusSecurityMode.Plaintext);
                 case S7CommPlusSecurityMode.Auto:
                     var tlsResult = ConnectAndSetNegotiatedMode(options, S7CommPlusSecurityMode.Tls);
-                    if (tlsResult == 0)
+                    if (tlsResult == 0 || tlsResult == S7Consts.errTlsServerCertificateRejected)
                     {
-                        return 0;
+                        // Never downgrade to legacy challenge after the server certificate was rejected.
+                        return tlsResult;
                     }
                     options.Logger.LogInformation("TLS connect to PLC {Address}:{Port} failed with {ErrorCode}; trying legacy challenge authentication.", options.Address, options.Port, tlsResult);
                     TryDisconnect(options.DisconnectTimeoutMilliseconds);
@@ -1171,13 +1180,19 @@ namespace S7CommPlusDriver
         private int ConnectAndSetNegotiatedMode(S7CommPlusClientOptions options, S7CommPlusSecurityMode securityMode)
         {
             options.NegotiatedSecurityMode = null;
+            var certificateAttempt = options.BeginServerCertificateAttempt();
             int result;
             switch (securityMode)
             {
                 case S7CommPlusSecurityMode.Tls:
+                    // Observe-only when the caller set no pin/validator: accepts as before but records the leaf.
+                    var certificatePolicy = options.CreateCertificatePolicy() ?? TlsServerCertificatePolicy.NewObserveOnly();
                     result = ConnectTls(options.Address, options.Password, options.Username, options.ConnectTimeoutMilliseconds,
                         options.Port, options.LocalTsap, options.RemoteTsapBytes, options.TlsBackend,
-                        options.SecurityMode == S7CommPlusSecurityMode.Auto ? options : null);
+                        options.SecurityMode == S7CommPlusSecurityMode.Auto ? options : null, certificatePolicy);
+                    // Recorded on success and on failure so the caller can show the new fingerprint after a rejection.
+                    // Ignored when this attempt was abandoned (timeout/cancel) or superseded by a later attempt.
+                    options.CompleteServerCertificateAttempt(certificateAttempt, certificatePolicy.ObservedLeafDer);
                     break;
                 case S7CommPlusSecurityMode.LegacyChallenge:
                     result = ConnectLegacyChallenge(options);
@@ -1260,7 +1275,8 @@ namespace S7CommPlusDriver
 
         private int ConnectTls(string address, string password = "", string username = "", int timeoutMs = 5000,
             int port = 102, ushort localTsap = 0x0600, byte[] remoteTsap = null,
-            S7CommPlusTlsBackend tlsBackend = S7CommPlusTlsBackend.OpenSsl, S7CommPlusClientOptions autoOptions = null)
+            S7CommPlusTlsBackend tlsBackend = S7CommPlusTlsBackend.OpenSsl, S7CommPlusClientOptions autoOptions = null,
+            TlsServerCertificatePolicy certificatePolicy = null)
         {
             if (timeoutMs > 0) {
                 m_ReadTimeout = timeoutMs;
@@ -1303,7 +1319,7 @@ namespace S7CommPlusDriver
 
             #region Step 2: Activate TLS. Everything from here onwards is TLS encrypted.
 
-            res = m_client.SslActivate(tlsBackend);
+            res = m_client.SslActivate(tlsBackend, certificatePolicy);
             if (res != 0)
             {
                 m_LastErrorDetail = m_client.LastErrorDetail;

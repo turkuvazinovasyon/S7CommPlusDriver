@@ -1,3 +1,7 @@
+// Modified 2026-12-17 for the 2WinScada H1 build (SCD-506, 6.11.0-h1.1): the server certificate is evaluated by
+// TlsServerCertificatePolicy inside NotifyServerCertificate instead of being accepted unconditionally.
+// Changed 2026-12-17 for 6.11.0-h1.2 (review r1): NotifyHandshakeComplete refuses to complete with an enforced policy
+// that was never evaluated.
 using Org.BouncyCastle.Security;
 using Org.BouncyCastle.Tls;
 using Org.BouncyCastle.Tls.Crypto.Impl.BC;
@@ -23,12 +27,12 @@ namespace S7CommPlusDriver.Tls
         private volatile bool _disposed;
         private bool _handshakeStarted;
 
-        public BouncyCastleTlsConnector(IS7TlsConnectorCallback dataSink)
+        public BouncyCastleTlsConnector(IS7TlsConnectorCallback dataSink, TlsServerCertificatePolicy certificatePolicy = null)
         {
             _dataSink = dataSink ?? throw new ArgumentNullException(nameof(dataSink));
             _recordStream = new BlockingTlsRecordStream(_dataSink);
             _protocol = new TlsClientProtocol(_recordStream);
-            _tlsClient = new PlcTlsClient();
+            _tlsClient = new PlcTlsClient(certificatePolicy);
 
             _readerThread = new Thread(ReadDecryptedData)
             {
@@ -150,11 +154,13 @@ namespace S7CommPlusDriver.Tls
 
         private sealed class PlcTlsClient : DefaultTlsClient
         {
+            private readonly TlsServerCertificatePolicy _certificatePolicy;
             private byte[] _omsExporterSecret;
 
-            public PlcTlsClient()
+            public PlcTlsClient(TlsServerCertificatePolicy certificatePolicy)
                 : base(new BcTlsCrypto(new SecureRandom()))
             {
+                _certificatePolicy = certificatePolicy;
             }
 
             public TlsClientContext Context { get; private set; }
@@ -200,11 +206,14 @@ namespace S7CommPlusDriver.Tls
 
             public override TlsAuthentication GetAuthentication()
             {
-                return new AcceptAnyServerCertificateAuthentication();
+                return new PolicyServerCertificateAuthentication(_certificatePolicy);
             }
 
             public override void NotifyHandshakeComplete()
             {
+                // Invariant: an enforced pin/validator must have accepted the server certificate in this handshake.
+                // Guards against any handshake path that would skip NotifyServerCertificate.
+                _certificatePolicy?.EnsureEvaluated();
                 base.NotifyHandshakeComplete();
 
                 // Bouncy Castle clears the TLS exporter master secret as soon as this callback returns.
@@ -216,10 +225,22 @@ namespace S7CommPlusDriver.Tls
             }
         }
 
-        private sealed class AcceptAnyServerCertificateAuthentication : TlsAuthentication
+        /// <summary>
+        /// Delegates the server certificate decision to the connect attempt's policy. Without a policy every
+        /// certificate is accepted (previous behaviour); an observe-only policy records the leaf and accepts.
+        /// </summary>
+        private sealed class PolicyServerCertificateAuthentication : TlsAuthentication
         {
+            private readonly TlsServerCertificatePolicy _policy;
+
+            public PolicyServerCertificateAuthentication(TlsServerCertificatePolicy policy)
+            {
+                _policy = policy;
+            }
+
             public void NotifyServerCertificate(TlsServerCertificate serverCertificate)
             {
+                _policy?.Evaluate(serverCertificate);
             }
 
             public TlsCredentials GetClientCredentials(CertificateRequest certificateRequest)

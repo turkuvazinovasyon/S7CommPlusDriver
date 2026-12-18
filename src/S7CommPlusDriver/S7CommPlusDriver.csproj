@@ -6,7 +6,12 @@
     <LangVersion>10.0</LangVersion>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
-  <PropertyGroup Condition="'$(TargetFramework)' == 'net48' Or '$(TargetFramework)' == 'net8.0' Or '$(TargetFramework)' == 'net9.0'">
+  <!-- 2WinScada H1 build (SCD-506, 2026-12-17): -p:S7CommPlusTlsOnly=true builds without HarpoS7 (no Auto/LegacyChallenge)
+       and without the bundled OpenSSL native binaries (BouncyCastle backend only). Default build is unchanged. -->
+  <PropertyGroup>
+    <S7CommPlusTlsOnly Condition="'$(S7CommPlusTlsOnly)' == ''">false</S7CommPlusTlsOnly>
+  </PropertyGroup>
+  <PropertyGroup Condition="'$(S7CommPlusTlsOnly)' != 'true' And ('$(TargetFramework)' == 'net48' Or '$(TargetFramework)' == 'net8.0' Or '$(TargetFramework)' == 'net9.0')">
     <DefineConstants>$(DefineConstants);HARPOS7_LEGACY_AUTH</DefineConstants>
   </PropertyGroup>
   <PropertyGroup>
@@ -25,7 +30,7 @@
     <PackageReference Include="PolySharp" Version="1.16.0" PrivateAssets="all" />
     <PackageReference Include="System.Memory" Version="4.6.3" />
   </ItemGroup>
-  <ItemGroup>
+  <ItemGroup Condition="'$(S7CommPlusTlsOnly)' != 'true'">
     <Content Include="runtimes\**\*">
       <CopyToOutputDirectory>PreserveNewest</CopyToOutputDirectory>
       <Pack>true</Pack>
@@ -35,15 +40,17 @@
   <ItemGroup>
     <Content Remove="runtimes\info.txt" />
   </ItemGroup>
-  <ItemGroup>
+  <ItemGroup Condition="'$(S7CommPlusTlsOnly)' != 'true'">
     <None Include="build\net8.0\CopyNativeFiles.targets" Pack="true" PackagePath="build\net8.0\DotNetProjects.S7CommPlusDriver.targets" />
+  </ItemGroup>
+  <ItemGroup>
     <None Include="README.md" Pack="true" PackagePath="\" />
   </ItemGroup>
   <ItemGroup>
     <Folder Include="runtimes\linux-x64\" />
     <Folder Include="runtimes\osx-x64\" />
   </ItemGroup>
-  <ItemGroup Condition="'$(TargetFramework)' == 'net48' Or '$(TargetFramework)' == 'net8.0' Or '$(TargetFramework)' == 'net9.0'">
+  <ItemGroup Condition="'$(S7CommPlusTlsOnly)' != 'true' And ('$(TargetFramework)' == 'net48' Or '$(TargetFramework)' == 'net8.0' Or '$(TargetFramework)' == 'net9.0')">
     <PackageReference Include="HarpoS7">
       <Version>1.2.0</Version>
     </PackageReference>

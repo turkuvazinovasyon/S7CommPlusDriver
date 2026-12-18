@@ -4,6 +4,14 @@
  *
  * Based on Snap7 (Sharp7.cs) by Davide Nardella licensed under LGPL
  *
+ * Modified 2026-12-17 for the 2WinScada H1 build (SCD-506, 6.11.0-h1.1):
+ * SslActivate passes a TLS server certificate policy to the BouncyCastle
+ * connector, maps a policy rejection to errTlsServerCertificateRejected and
+ * refuses an enforced policy on the OpenSSL backend.
+ * Changed 2026-12-17 for 6.11.0-h1.2 (review r1): a server that presents the
+ * pinned certificate but fails the handshake signature/Finished check
+ * (decrypt_error) is reported as a certificate rejection as well.
+ *
  /****************************************************************************/
 #endregion
 
@@ -173,8 +181,48 @@ namespace S7CommPlusDriver
 			}
 		}
 
+		/// <summary>
+		/// Returns <see langword="true"/> when an enforced policy accepted the presented certificate but the handshake then
+		/// failed locally with <c>decrypt_error</c> (CertificateVerify signature or Finished check). The peer showed the pinned
+		/// certificate without proving possession of its key, which is a certificate rejection, not a transient error.
+		/// </summary>
+		/// <param name="certificatePolicy">Policy of the failed connect attempt.</param>
+		/// <param name="exception">Exception raised by the handshake.</param>
+		/// <returns><see langword="true"/> for a proof-of-possession failure after an accepted pin or validator.</returns>
+		private static bool IsPinnedPeerProofFailure(TlsServerCertificatePolicy certificatePolicy, Exception exception)
+		{
+			if (!certificatePolicy.Enforced || !certificatePolicy.Accepted)
+			{
+				return false;
+			}
+
+			for (var current = exception; current != null; current = current.InnerException)
+			{
+				// TlsFatalAlert is raised locally; an alert sent by the peer surfaces as TlsFatalAlertReceived instead.
+				if (current is Org.BouncyCastle.Tls.TlsFatalAlert alert
+					&& alert.AlertDescription == Org.BouncyCastle.Tls.AlertDescription.decrypt_error)
+				{
+					return true;
+				}
+			}
+
+			return false;
+		}
+
 		// Startet OpenSSL und aktiviert ab jetzt TLS
 		public int SslActivate(S7CommPlusTlsBackend tlsBackend = S7CommPlusTlsBackend.OpenSsl)
+		{
+			return SslActivate(tlsBackend, null);
+		}
+
+		/// <summary>
+		/// Starts TLS with an optional server certificate policy evaluated inside the handshake.
+		/// </summary>
+		/// <param name="tlsBackend">The TLS implementation.</param>
+		/// <param name="certificatePolicy">Policy of this connect attempt; <see langword="null"/> accepts any certificate.</param>
+		/// <returns>0 on success, <see cref="S7Consts.errTlsServerCertificateRejected"/> when the policy rejected the
+		/// certificate or cannot be enforced by the backend, otherwise <see cref="S7Consts.errOpenSSL"/>.</returns>
+		internal int SslActivate(S7CommPlusTlsBackend tlsBackend, TlsServerCertificatePolicy certificatePolicy)
 		{
 			int ret;
 			LastErrorDetail = string.Empty;
@@ -183,11 +231,18 @@ namespace S7CommPlusDriver
 				m_TlsBackend = tlsBackend;
 				if (m_TlsBackend == S7CommPlusTlsBackend.BouncyCastle)
 				{
-					var bouncyCastleConnector = new BouncyCastleTlsConnector(this);
+					var bouncyCastleConnector = new BouncyCastleTlsConnector(this, certificatePolicy);
 					m_sslconn = bouncyCastleConnector;
 					m_SslActive = true;
 					bouncyCastleConnector.StartHandshake();
 					return 0;
+				}
+
+				if (certificatePolicy != null && certificatePolicy.Enforced)
+				{
+					// The OpenSSL connector performs no certificate verification; never ignore a pin silently.
+					LastErrorDetail = "TLS server certificate pinning is not supported by the OpenSSL backend.";
+					return S7Consts.errTlsServerCertificateRejected;
 				}
 
 				ret = Native.OPENSSL_init_ssl(0, IntPtr.Zero); // returns 1 on success or 0 on error
@@ -222,6 +277,15 @@ namespace S7CommPlusDriver
 			}
 			catch (Exception ex)
 			{
+				if (certificatePolicy != null && (certificatePolicy.Rejected || IsPinnedPeerProofFailure(certificatePolicy, ex)))
+				{
+					// Fixed text only: nothing from the peer (certificate fields, alert text) reaches the error detail.
+					LastErrorDetail = "TLS server certificate rejected by the configured pin or validator.";
+					m_SslActive = false;
+					m_sslconn?.Dispose();
+					m_sslconn = null;
+					return S7Consts.errTlsServerCertificateRejected;
+				}
 				LastErrorDetail = CreateOpenSslActivationError(tlsBackend, ex);
 				m_SslActive = false;
 				m_sslconn?.Dispose();
@@ -946,6 +1010,7 @@ namespace S7CommPlusDriver
 				case S7Consts.errS7CommPlusLegacyAuthentication: return "S7COMMP : Legacy challenge authentication failed";
 				case S7Consts.errS7CommPlusDigestMismatch: return "S7COMMP : Legacy packet digest mismatch";
 				case S7Consts.errS7CommPlusLegacyRequestTooLarge: return "S7COMMP : Legacy request exceeds single-frame limit";
+				case S7Consts.errTlsServerCertificateRejected: return "TLS : Server certificate rejected (pin or validator)";
 				default: return "CLI : Unknown error (0x" + Convert.ToString(Error, 16) + ")";
 			};
 		}

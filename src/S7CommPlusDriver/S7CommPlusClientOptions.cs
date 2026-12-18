@@ -1,6 +1,11 @@
+// Modified 2026-12-17 for the 2WinScada H1 build (SCD-506, 6.11.0-h1.1): TLS server certificate pin, validator
+// callback and observed server certificate.
+// Changed 2026-12-17 for 6.11.0-h1.2 (review r1): the observed server certificate is attempt-scoped, so an abandoned
+// (timed-out or cancelled) connect attempt can no longer overwrite the value of a later attempt.
 using Microsoft.Extensions.Logging;
 using Microsoft.Extensions.Logging.Abstractions;
 using S7CommPlusDriver.Internal;
+using S7CommPlusDriver.Tls;
 using System;
 using System.Text;
 
@@ -9,6 +14,11 @@ namespace S7CommPlusDriver
     public sealed class S7CommPlusClientOptions
     {
         private string _remoteTsap;
+        private byte[] _serverCertificateSha256Pin;
+        private byte[] _serverCertificate;
+        private int _serverCertificateAttempt;
+        // Guards _serverCertificate and _serverCertificateAttempt; clones share it, which is harmless (lock only).
+        private readonly object _serverCertificateGate = new object();
 
         public string Address { get; set; } = string.Empty;
         public int Port { get; set; } = S7CommPlusDefaults.IsoTcpPort;
@@ -62,6 +72,57 @@ namespace S7CommPlusDriver
         public S7CommPlusTlsBackend TlsBackend { get; set; } = S7CommPlusTlsBackend.BouncyCastle;
         public S7CommPlusSecurityMode? NegotiatedSecurityMode { get; internal set; }
         /// <summary>
+        /// Gets or sets the expected SHA-256 hash (32 bytes) of the DER encoding of the TLS server (leaf) certificate.
+        /// </summary>
+        /// <remarks>
+        /// When set, the certificate is checked inside the TLS handshake; a mismatch aborts the handshake with a
+        /// <c>bad_certificate</c> alert before any S7CommPlus PDU is sent and the connect fails with
+        /// <see cref="S7Consts.errTlsServerCertificateRejected"/> (not transient). Requires
+        /// <see cref="S7CommPlusSecurityMode.Tls"/> and <see cref="S7CommPlusTlsBackend.BouncyCastle"/>.
+        /// <see langword="null"/> (default) keeps the previous accept-any behaviour. The value is copied on get and set.
+        /// </remarks>
+        public byte[] ServerCertificateSha256Pin
+        {
+            get => CopyOrNull(_serverCertificateSha256Pin);
+            set => _serverCertificateSha256Pin = CopyOrNull(value);
+        }
+        /// <summary>
+        /// Gets or sets an optional callback that receives a copy of the TLS server (leaf) certificate DER encoding
+        /// inside the handshake and returns <see langword="false"/> to reject it.
+        /// </summary>
+        /// <remarks>
+        /// Runs after a successful <see cref="ServerCertificateSha256Pin"/> check, or alone when no pin is set. A callback
+        /// that throws rejects the certificate. Same mode/backend requirements and error code as the pin.
+        /// </remarks>
+        public Func<byte[], bool> ServerCertificateValidator { get; set; }
+        /// <summary>
+        /// Gets the DER encoding of the leaf certificate the server presented during the last TLS connect attempt, also
+        /// after a rejected attempt; <see langword="null"/> when no certificate was received or the mode was not TLS.
+        /// </summary>
+        /// <remarks>
+        /// Read it from <c>S7CommPlusClient.Options</c> after <c>ConnectAsync</c> returns or throws. The value is a copy and
+        /// is attempt-scoped: a connect attempt that timed out or was cancelled never writes it (also not later from its
+        /// abandoned worker thread), and every new attempt clears it first. It is an observation, not a trust decision:
+        /// it is meaningful together with success or <see cref="S7Consts.errTlsServerCertificateRejected"/>.
+        /// </remarks>
+        public byte[] ServerCertificate
+        {
+            get
+            {
+                lock (_serverCertificateGate)
+                {
+                    return CopyOrNull(_serverCertificate);
+                }
+            }
+            internal set
+            {
+                lock (_serverCertificateGate)
+                {
+                    _serverCertificate = CopyOrNull(value);
+                }
+            }
+        }
+        /// <summary>
         /// Gets or sets the optional 16-character Siemens public-key identifier used when a legacy PLC reports
         /// only its two-character key-family fingerprint, for example <c>00</c>.
         /// </summary>
@@ -99,6 +160,60 @@ namespace S7CommPlusDriver
             ? LegacyServerSessionRole.Hmi
             : LegacyServerSessionRole.EngineeringSystem;
         internal string LegacyPublicKeyFingerprintOverride { get; set; }
+
+        internal bool HasServerCertificatePolicy => _serverCertificateSha256Pin != null || ServerCertificateValidator != null;
+
+        internal TlsServerCertificatePolicy CreateCertificatePolicy()
+        {
+            return HasServerCertificatePolicy
+                ? new TlsServerCertificatePolicy(_serverCertificateSha256Pin, ServerCertificateValidator)
+                : null;
+        }
+
+        /// <summary>
+        /// Starts a new server certificate observation: clears <see cref="ServerCertificate"/> and invalidates every
+        /// earlier attempt.
+        /// </summary>
+        /// <returns>The attempt token to pass to <see cref="CompleteServerCertificateAttempt"/>.</returns>
+        internal int BeginServerCertificateAttempt()
+        {
+            lock (_serverCertificateGate)
+            {
+                _serverCertificate = null;
+                return ++_serverCertificateAttempt;
+            }
+        }
+
+        /// <summary>
+        /// Records the certificate observed by an attempt, unless a later attempt began or the attempt was abandoned.
+        /// </summary>
+        /// <param name="attempt">Token returned by <see cref="BeginServerCertificateAttempt"/>.</param>
+        /// <param name="certificateDer">Observed leaf DER, or <see langword="null"/>.</param>
+        internal void CompleteServerCertificateAttempt(int attempt, byte[] certificateDer)
+        {
+            lock (_serverCertificateGate)
+            {
+                if (attempt == _serverCertificateAttempt)
+                {
+                    _serverCertificate = CopyOrNull(certificateDer);
+                }
+            }
+        }
+
+        /// <summary>
+        /// Abandons the current attempt (timeout or cancellation): clears <see cref="ServerCertificate"/> and makes any
+        /// later <see cref="CompleteServerCertificateAttempt"/> call of that attempt a no-op.
+        /// </summary>
+        internal void AbandonServerCertificateAttempt()
+        {
+            lock (_serverCertificateGate)
+            {
+                _serverCertificate = null;
+                _serverCertificateAttempt++;
+            }
+        }
+
+        private static byte[] CopyOrNull(byte[] value) => value == null ? null : (byte[])value.Clone();
 
         internal S7CommPlusClientOptions Clone()
         {
@@ -163,6 +278,18 @@ namespace S7CommPlusDriver
                 throw new ArgumentException(
                     "Legacy public-key id must contain exactly 16 hexadecimal characters.",
                     nameof(LegacyPublicKeyId));
+            }
+            if (_serverCertificateSha256Pin != null && _serverCertificateSha256Pin.Length != TlsServerCertificatePolicy.Sha256Length)
+            {
+                throw new ArgumentException("Server certificate pin must be a 32-byte SHA-256 value.", nameof(ServerCertificateSha256Pin));
+            }
+            if (HasServerCertificatePolicy && SecurityMode != S7CommPlusSecurityMode.Tls)
+            {
+                throw new ArgumentException("Server certificate pinning requires SecurityMode.Tls.", nameof(SecurityMode));
+            }
+            if (HasServerCertificatePolicy && TlsBackend != S7CommPlusTlsBackend.BouncyCastle)
+            {
+                throw new NotSupportedException("Server certificate pinning is implemented for the BouncyCastle TLS backend only.");
             }
 #if NETFRAMEWORK
             if (TlsBackend == S7CommPlusTlsBackend.OpenSsl)

@@ -17,6 +17,8 @@
  * falls back to legacy challenge after a certificate rejection.
  * Changed 2026-12-17 for 6.11.0-h1.2 (review r1): the observed certificate is
  * written attempt-scoped (BeginServerCertificateAttempt / Complete...).
+ * Changed 2026-12-21 for 6.11.0-h1.3: permanent send shutdown and scalar response evidence.
+ * Changed 2026-12-23 for 6.11.0-h1.4: multidimensional Bool arrays pad their access IDs like BBOOL arrays.
  /****************************************************************************/
 #endregion
 
@@ -40,8 +42,42 @@ namespace S7CommPlusDriver
     {
         #region Private Members
         private S7Client m_client;
+        private readonly Func<S7Client> _createTransportClient;
+        private S7CommPlusSendLifetime _sendLifetime;
+
+        /// <summary>Creates a protocol session with an optional controlled transport for lab tests.</summary>
+        /// <param name="createTransportClient">Factory for the S7 transport client, defaulting to the production transport.</param>
+        internal S7CommPlusProtocolSession(Func<S7Client> createTransportClient = null)
+        {
+            _createTransportClient = createTransportClient ?? (() => new S7Client());
+        }
+
+        /// <summary>Attaches send admission shared across every physical connection of the owner.</summary>
+        /// <param name="lifetime">The high-level client's send lifetime.</param>
+        internal void SetSendLifetime(S7CommPlusSendLifetime lifetime) => _sendLifetime = lifetime;
+
+        /// <summary>Closes the current socket without taking protocol send or dispatch locks.</summary>
+        /// <returns>The transport close result.</returns>
+        internal int AbortTransport() => Volatile.Read(ref m_client)?.AbortTransport() ?? 0;
         private MemoryStream m_ReceivedPDU;
-        private MemoryStream m_ReceivedTempPDU;
+        private FramedPdu m_ReceivedTempPDU;
+        private int _rawWriteResponseLimit;
+
+        /// <summary>Retains the framing facts a raw write caller needs alongside the assembled payload.</summary>
+        private sealed class FramedPdu : MemoryStream
+        {
+            /// <summary>Starts the assembled PDU at the first fragment's version.</summary>
+            /// <param name="capacity">Initial buffer capacity.</param>
+            /// <param name="version">Protocol version of the first fragment.</param>
+            internal FramedPdu(int capacity, byte version) : base(capacity) => Version = version;
+
+            /// <summary>The version in the first fragment's header.</summary>
+            internal byte Version { get; }
+
+            /// <summary>Whether all fragments had the same version and the final trailer was valid.</summary>
+            internal bool CompleteFrame { get; set; } = true;
+        }
+
         private S7CommPlusReceiveQueue<ReceivedS7PlusPdu> m_ReceivedPDUs = CreateReceiveQueue();
         private readonly object m_RequestLock = new object();
         private readonly object m_ReceiveDispatchLock = new object();
@@ -164,9 +200,16 @@ namespace S7CommPlusDriver
             }
         }
 
+        /// <summary>Reads a queued response while the transport admits protocol work.</summary>
+        /// <param name="timeout">Maximum queue wait in milliseconds.</param>
+        /// <param name="pdu">The received protocol frame, if any.</param>
+        /// <returns>The receive status code.</returns>
         private int ReceiveNextS7plusPdu(int timeout, out MemoryStream pdu)
         {
             pdu = null;
+            if (_sendLifetime?.IsClosed == true)
+                return S7Consts.errTCPNotConnected;
+
             var result = m_ReceivedPDUs.Read(timeout, out var received);
             if (result != 0) return result;
             if (received.ErrorCode != 0) return received.ErrorCode;
@@ -253,7 +296,12 @@ namespace S7CommPlusDriver
             }
         }
 
-        private int SendS7plusFunctionObjectAndWait(IS7pRequest funcObj, int timeout)
+        /// <summary>Sends a request and serializes dispatch of its response.</summary>
+        /// <param name="funcObj">The request to send.</param>
+        /// <param name="timeout">Maximum protocol wait in milliseconds.</param>
+        /// <param name="observeWriteResponse">Retains a mismatched write sequence for the raw evidence caller.</param>
+        /// <returns>The exchange status code.</returns>
+        private int SendS7plusFunctionObjectAndWait(IS7pRequest funcObj, int timeout, bool observeWriteResponse = false)
         {
             lock (m_RequestLock)
             lock (m_ReceiveDispatchLock)
@@ -267,7 +315,7 @@ namespace S7CommPlusDriver
                     }
 
                     m_LastError = 0;
-                    return WaitForExpectedResponse(funcObj, timeout);
+                    return WaitForExpectedResponse(funcObj, timeout, observeWriteResponse);
                 }
                 finally
                 {
@@ -300,13 +348,18 @@ namespace S7CommPlusDriver
             }
         }
 
-        private int WaitForExpectedResponse(IS7pRequest request, int timeout)
+        /// <summary>Receives the response selected by dispatch before the protocol deadline.</summary>
+        /// <param name="request">The request whose response is expected.</param>
+        /// <param name="timeout">Maximum wait in milliseconds.</param>
+        /// <param name="observeWriteResponse">Retains a mismatched write sequence for the raw evidence caller.</param>
+        /// <returns>The protocol status code.</returns>
+        private int WaitForExpectedResponse(IS7pRequest request, int timeout, bool observeWriteResponse = false)
         {
             var deadline = RuntimeCompatibility.TickCount64 + Math.Max(1, timeout);
             while (RuntimeCompatibility.TickCount64 < deadline)
             {
                 var remaining = (int)Math.Min(50, Math.Max(1, deadline - RuntimeCompatibility.TickCount64));
-                var result = DispatchOneReceivedPdu(remaining, request, 0, out var responsePdu, out _);
+                var result = DispatchOneReceivedPdu(remaining, request, 0, out var responsePdu, out _, observeWriteResponse: observeWriteResponse);
                 if (result == S7Consts.errCliJobTimeout || result == S7Consts.errTCPReceiveTimeout)
                 {
                     continue;
@@ -356,7 +409,18 @@ namespace S7CommPlusDriver
             return S7Consts.errCliJobTimeout;
         }
 
-        private int DispatchOneReceivedPdu(int timeout, IS7pRequest expectedResponse, uint notificationSubscriptionObjectId, out MemoryStream responsePdu, out Notification matchingNotification, ISet<ushort> acceptedResponseSequences = null)
+        /// <summary>Routes one queued message to the expected response or notification consumer.</summary>
+        /// <param name="timeout">Maximum wait in milliseconds.</param>
+        /// <param name="expectedResponse">Request expecting a response, if any.</param>
+        /// <param name="notificationSubscriptionObjectId">Expected notification subscription, or zero.</param>
+        /// <param name="responsePdu">The selected response PDU, if any.</param>
+        /// <param name="matchingNotification">The selected notification, if any.</param>
+        /// <param name="acceptedResponseSequences">Other sequences admitted by a pipelined read.</param>
+        /// <param name="observeWriteResponse">Retains a mismatched write sequence for the raw evidence caller.</param>
+        /// <returns>The receive or protocol status code.</returns>
+        private int DispatchOneReceivedPdu(int timeout, IS7pRequest expectedResponse, uint notificationSubscriptionObjectId,
+            out MemoryStream responsePdu, out Notification matchingNotification, ISet<ushort> acceptedResponseSequences = null,
+            bool observeWriteResponse = false)
         {
             responsePdu = null;
             matchingNotification = null;
@@ -380,7 +444,7 @@ namespace S7CommPlusDriver
                     {
                         if (expectedResponse != null
                             && function == expectedResponse.FunctionCode
-                            && (sequenceNumber == expectedResponse.SequenceNumber
+                            && (sequenceNumber == expectedResponse.SequenceNumber || observeWriteResponse
                                 || acceptedResponseSequences?.Contains(sequenceNumber) == true))
                         {
                             pdu.Position = 0;
@@ -842,6 +906,9 @@ namespace S7CommPlusDriver
             }
         }
 
+        /// <summary>Assembles borrowed transport fragments and records framing evidence for raw write replies.</summary>
+        /// <param name="PDU">Borrowed receive buffer.</param>
+        /// <param name="len">Number of active bytes in the buffer.</param>
         private void OnDataReceived(byte[] PDU, int len)
         {
             // In this method, we've got always a complete TPDU (from protocol layer above) without fragmentation
@@ -869,10 +936,6 @@ namespace S7CommPlusDriver
                 PublishReceiveError(S7Consts.errIsoInvalidPDU);
                 return;
             }
-            if (!m_ReceivedNeedMoreDataForCompletePDU)
-            {
-                m_ReceivedTempPDU = new MemoryStream(len);
-            }
             // S7comm-plus
             byte protoVersion;
             int pos = 0;
@@ -895,7 +958,12 @@ namespace S7CommPlusDriver
             // For the first fragment, write the ProtocolVersion into the stream in advance
             if (!m_ReceivedNeedMoreDataForCompletePDU)
             {
+                m_ReceivedTempPDU = new FramedPdu(len, protoVersion);
                 m_ReceivedTempPDU.Write(PDU, pos, 1);
+            }
+            else if (m_ReceivedTempPDU.Version != protoVersion)
+            {
+                m_ReceivedTempPDU.CompleteFrame = false;
             }
             pos++;
 
@@ -979,6 +1047,15 @@ namespace S7CommPlusDriver
                         dataPos += LegacyDigestFieldLength;
                         dataLen -= LegacyDigestFieldLength;
                     }
+                    var responseLimit = Volatile.Read(ref _rawWriteResponseLimit);
+                    if (responseLimit > 0 && m_ReceivedTempPDU.Length + dataLen > responseLimit)
+                    {
+                        m_ReceivedNeedMoreDataForCompletePDU = false;
+                        m_ReceivedTempPDU = null;
+                        PublishReceiveError(S7Consts.errIsoInvalidPDU);
+                        return;
+                    }
+
                     // Copy data part to destination stream
                     m_ReceivedTempPDU.Write(PDU, dataPos, dataLen);
                     pos += s7HeaderDataLen;
@@ -986,11 +1063,14 @@ namespace S7CommPlusDriver
                     if ((len - 4 - 4) == s7HeaderDataLen)
                     {
                         m_ReceivedNeedMoreDataForCompletePDU = false;
+                        m_ReceivedTempPDU.CompleteFrame &= PDU[pos] == S7CommPlusProtocolConstants.FrameMarker
+                            && PDU[pos + 1] == protoVersion && GetWordAt(PDU, pos + 2) == 0;
                         m_ReceivedTempPDU.Position = 0;    // Set position back to zero, ready for readout
                         m_NewS7CommPlusReceived = true;
                     }
                     else
                     {
+                        m_ReceivedTempPDU.CompleteFrame &= pos == len;
                         m_ReceivedNeedMoreDataForCompletePDU = true;
                     }
                 }
@@ -1129,17 +1209,8 @@ namespace S7CommPlusDriver
         #endregion
 
         #region Public Methods
-        /// <summary>
-        /// Establishes a connection to the PLC.
-        /// </summary>
-        /// <param name="address">PLC IP address</param>
-        /// <param name="password">PLC password (if set)</param>
-        /// <param name="timeoutMs">read timeout in milliseconds (default: 5000 ms)</param>
-        /// <returns></returns>
-        public bool IsConnected
-        {
-            get { return m_client?.Connected == true; }
-        }
+        /// <summary>Whether the captured S7 transport still has an active physical connection.</summary>
+        public bool IsConnected => Volatile.Read(ref m_client)?.Connected == true;
 
         public int Connect(string address, string password = "", string username = "", int timeoutMs = 5000, int port = 102, ushort localTsap = 0x0600, byte[] remoteTsap = null)
         {
@@ -1263,7 +1334,9 @@ namespace S7CommPlusDriver
             typeInfoList.Clear();
             m_ReceivedPDUs.Complete();
             m_ReceivedPDUs = CreateReceiveQueue();
-            m_client = new S7Client();
+            var client = _createTransportClient();
+            client.SetSendLifetime(_sendLifetime);
+            Volatile.Write(ref m_client, client);
             m_client.OnBorrowedDataReceived = this.OnDataReceived;
             m_client.OnReceiveError = this.PublishReceiveError;
             m_client.PLCPort = port;
@@ -1745,6 +1818,51 @@ namespace S7CommPlusDriver
                 if (result != 0 || response != null) return (result, response);
             }
             return (S7Consts.errCliJobTimeout, null);
+        }
+
+        /// <summary>Sends exactly one bounded scalar write and decodes its unprojected response.</summary>
+        /// <param name="address">The resolved scalar address.</param>
+        /// <param name="value">The encoded scalar value.</param>
+        /// <returns>Raw exchange and response fields, including any invalid sparse entries.</returns>
+        internal S7CommPlusWriteEvidence WriteScalarWithEvidence(ItemAddress address, PValue value)
+        {
+            var version = m_LegacyDigestActive ? ProtocolVersion.V3 : ProtocolVersion.V2;
+            var payloadLimit = GetSingleFramePayloadLimit(version);
+            var request = CreateWriteRequestBatch(new[] { address }, new[] { value }, 0,
+                Math.Max(1, m_CommunicationResources.TagsPerWriteRequestMax), payloadLimit, out var count,
+                usePlaintextFraming: m_NegotiatedSecurityMode == S7CommPlusSecurityMode.Plaintext);
+            if (ExceedsSingleFramePayload(request, payloadLimit))
+            {
+                return new S7CommPlusWriteEvidence
+                {
+                    RequestItemCount = count,
+                    ExchangeErrorCode = S7Consts.errCliSizeOverPDU
+                };
+            }
+
+            m_LastErrorDetail = string.Empty;
+            m_ReceivedPDU = null;
+            Volatile.Write(ref _rawWriteResponseLimit, payloadLimit + 1); // The assembled buffer includes its version byte.
+            try
+            {
+                var error = SendS7plusFunctionObjectAndWait(request, m_ReadTimeout, observeWriteResponse: true);
+                var evidence = new S7CommPlusWriteEvidence
+                {
+                    RequestItemCount = count,
+                    ExchangeErrorCode = error,
+                    CompleteFrame = error == 0 && m_ReceivedPDU is FramedPdu { CompleteFrame: true },
+                    ExpectedVersion = request.ProtocolVersion,
+                    ExpectedSequenceNumber = request.SequenceNumber,
+                    ExpectedIntegrityId = request.WithIntegrityId ? unchecked(request.SequenceNumber + request.IntegrityId) : null
+                };
+                if (error == 0)
+                    evidence.Decode(m_ReceivedPDU);
+                return evidence;
+            }
+            finally
+            {
+                Volatile.Write(ref _rawWriteResponseLimit, 0);
+            }
         }
 
         public int WriteValues(List<ItemAddress> addresslist, List<PValue> values, out List<UInt64> errors)
@@ -2267,7 +2385,7 @@ namespace S7CommPlusDriver
             }
 
             // calc dim size
-            if (varType.Softdatatype == Softdatatype.S7COMMP_SOFTDATATYPE_BBOOL)
+            if (Softdatatype.PadsInnermostDimensionToByte(varType.Softdatatype))
             {
                 var remainder = MdimArrayElementCount[0] % 8;
                 if (remainder != 0)
@@ -2590,7 +2708,7 @@ namespace S7CommPlusDriver
             // Browse dimensions are printed left-to-right, while the protocol calculates linear access IDs innermost-first.
             var logicalCounts = dimensions.Reverse().Select(dimension => dimension.ElementCount).ToArray();
             var physicalCounts = (uint[])logicalCounts.Clone();
-            if (varInfo.Softdatatype == Softdatatype.S7COMMP_SOFTDATATYPE_BBOOL)
+            if (Softdatatype.PadsInnermostDimensionToByte(varInfo.Softdatatype))
             {
                 var remainder = physicalCounts[0] % 8;
                 if (remainder != 0)
@@ -2640,7 +2758,7 @@ namespace S7CommPlusDriver
             }
 
             var physicalCounts = (uint[])logicalCounts.Clone();
-            if (varType.Softdatatype == Softdatatype.S7COMMP_SOFTDATATYPE_BBOOL)
+            if (Softdatatype.PadsInnermostDimensionToByte(varType.Softdatatype))
             {
                 var remainder = physicalCounts[0] % 8;
                 if (remainder != 0)
@@ -2752,7 +2870,7 @@ namespace S7CommPlusDriver
                 var physicalElementCount = dimensions[dimensionIndex].ElementCount;
                 if (dimensionIndex == dimensions.Count - 1
                     && dimensions.Count > 1
-                    && aggregateVariable.Softdatatype == Softdatatype.S7COMMP_SOFTDATATYPE_BBOOL)
+                    && Softdatatype.PadsInnermostDimensionToByte(aggregateVariable.Softdatatype))
                 {
                     var remainder = physicalElementCount % 8;
                     if (remainder != 0)

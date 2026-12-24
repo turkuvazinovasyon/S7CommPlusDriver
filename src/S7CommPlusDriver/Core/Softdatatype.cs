@@ -19,6 +19,19 @@ namespace S7CommPlusDriver
 {
     public static class Softdatatype
     {
+        /// <summary>
+        /// Tells whether the PLC pads the innermost dimension of a multidimensional array of this datatype to a multiple of
+        /// eight elements when it assigns linear access IDs.
+        /// </summary>
+        /// <remarks>
+        /// Added 2026-12-23 for the 2WinScada H1 build (SCD-506, 6.11.0-h1.4): Bool (1) is treated like BBOOL (40). This is
+        /// about access IDs only; bit offsets, sizes and symbol CRCs still distinguish the two types.
+        /// </remarks>
+        /// <param name="softdatatype">Softdatatype of the array element.</param>
+        /// <returns><see langword="true"/> for both Bool representations.</returns>
+        internal static bool PadsInnermostDimensionToByte(uint softdatatype) =>
+            softdatatype == S7COMMP_SOFTDATATYPE_BBOOL || softdatatype == S7COMMP_SOFTDATATYPE_BOOL;
+
         public const uint S7COMMP_SOFTDATATYPE_VOID = 0;
         public const uint S7COMMP_SOFTDATATYPE_BOOL = 1;
         public const uint S7COMMP_SOFTDATATYPE_BYTE = 2;

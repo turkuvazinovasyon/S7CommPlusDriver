@@ -10,6 +10,9 @@
  * it under the terms of the GNU Lesser General Public License as
  * published by the Free Software Foundation, either version 3 of the
  * License, or (at your option) any later version.
+ *
+ * Changed 2026-12-23 for 6.11.0-h1.4 (SCD-506): multidimensional Bool arrays
+ * pad their access IDs like BBOOL arrays.
  /****************************************************************************/
 #endregion
 
@@ -594,8 +597,8 @@ namespace S7CommPlusDriver
                                 subnode.Childs.Add(arraynode);
                             }
                             xx[0]++;
-                            // BBOOL-Arrays on overflow the ID of the lowest array index goes only up to 8.
-                            if (subnode.Softdatatype == Softdatatype.S7COMMP_SOFTDATATYPE_BBOOL && xx[0] >= MdimArrayElementCount[0])
+                            // Bool- and BBOOL-Arrays on overflow the ID of the lowest array index goes only up to 8.
+                            if (Softdatatype.PadsInnermostDimensionToByte(subnode.Softdatatype) && xx[0] >= MdimArrayElementCount[0])
                             {
                                 if (MdimArrayElementCount[0] % 8 != 0)
                                 {

@@ -3,12 +3,14 @@
  * S7CommPlusDriver
  *
  * Based on Snap7 (Sharp7.cs) by Davide Nardella licensed under LGPL
+ * Changed 2026-12-21 for 6.11.0-h1.3: stable socket snapshots and permanent close.
  *
  /****************************************************************************/
 #endregion
 
 using System;
 using System.Net.Sockets;
+using System.Threading;
 
 namespace S7CommPlusDriver
 {
@@ -16,6 +18,7 @@ namespace S7CommPlusDriver
     class MsgSocket
 	{
 		private Socket TCPSocket;
+		private int _closed;
 		private int _ReadTimeout = 2000;
 		private int _WriteTimeout = 2000;
 		private int _ConnectTimeout = 1000;
@@ -28,21 +31,37 @@ namespace S7CommPlusDriver
 		// Socket owns a safe handle and performs its own finalization. This wrapper
 		// must not dispose managed objects from the GC finalizer thread.
 
-		public void Close()
+		/// <summary>Permanently closes this transport socket.</summary>
+		/// <param name="abort">Uses an immediate close without waiting for pending socket data.</param>
+		public void Close(bool abort = false)
 		{
-			if (TCPSocket != null)
-			{
-				TCPSocket.Dispose();
-				TCPSocket = null;
-			}
+			Interlocked.Exchange(ref _closed, 1);
+			var socket = Interlocked.Exchange(ref TCPSocket, null);
+			if (abort)
+				socket?.Close(0);
+			else
+				socket?.Dispose();
 		}
 
-		private void CreateSocket()
+		/// <summary>Publishes a configured socket only while this wrapper can still connect.</summary>
+		/// <returns>The socket to connect, if close has not retired the wrapper.</returns>
+		private Socket CreateSocket()
 		{
-			TCPSocket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp);
-			TCPSocket.NoDelay = true;
-			TCPSocket.ReceiveTimeout = _ReadTimeout;
-			TCPSocket.SendTimeout = _WriteTimeout;
+			if (Volatile.Read(ref _closed) != 0)
+				return null;
+
+			var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
+			{
+				NoDelay = true,
+				ReceiveTimeout = _ReadTimeout,
+				SendTimeout = _WriteTimeout
+			};
+			Interlocked.Exchange(ref TCPSocket, socket)?.Close(0);
+			if (Volatile.Read(ref _closed) == 0)
+				return socket;
+
+			Close(abort: true);
+			return null;
 		}
 
 		private void TCPPing(string Host, int Port)
@@ -68,6 +87,10 @@ namespace S7CommPlusDriver
 			PingSocket.Close();
 		}
 
+		/// <summary>Connects the socket published by this transport instance.</summary>
+		/// <param name="Host">PLC host.</param>
+		/// <param name="Port">PLC TCP port.</param>
+		/// <returns>The connection status code.</returns>
 		public int Connect(string Host, int Port)
 		{
 			LastError = 0;
@@ -78,8 +101,10 @@ namespace S7CommPlusDriver
 				if (LastError == 0)
 					try
 					{
-						CreateSocket();
-						TCPSocket.Connect(Host, Port);
+						var socket = CreateSocket();
+						if (socket == null)
+							return LastError = S7Consts.errTCPNotConnected;
+						socket.Connect(Host, Port);
 					}
 					catch
 					{
@@ -89,10 +114,16 @@ namespace S7CommPlusDriver
 			return LastError;
 		}
 
+		/// <summary>Reads exactly the requested bytes from a stable socket snapshot.</summary>
+		/// <param name="Buffer">Receive buffer.</param>
+		/// <param name="Start">First destination offset.</param>
+		/// <param name="Size">Number of bytes expected.</param>
+		/// <returns>The receive status code.</returns>
 		public int Receive(byte[] Buffer, int Start, int Size)
 		{
 			int bytesReadTotal = 0;
-			if (!Connected)
+			var socket = Volatile.Read(ref TCPSocket);
+			if (socket?.Connected != true)
 			{
 				return LastError = S7Consts.errTCPNotConnected;
 			}
@@ -100,7 +131,7 @@ namespace S7CommPlusDriver
 			{
 				while (bytesReadTotal < Size)
 				{
-					var bytesRead = TCPSocket.Receive(Buffer, Start + bytesReadTotal, Size - bytesReadTotal, SocketFlags.None);
+					var bytesRead = socket.Receive(Buffer, Start + bytesReadTotal, Size - bytesReadTotal, SocketFlags.None);
 					if (bytesRead == 0)
 					{
 						Close();
@@ -121,15 +152,20 @@ namespace S7CommPlusDriver
 			return LastError = 0;
 		}
 
+		/// <summary>Sends through a stable socket snapshot that can be closed concurrently.</summary>
+		/// <param name="Buffer">Buffer containing the bytes to send.</param>
+		/// <param name="Size">Number of bytes to send.</param>
+		/// <returns>The send status code.</returns>
 		public int Send(byte[] Buffer, int Size)
 		{
-			if (!Connected)
+			var socket = Volatile.Read(ref TCPSocket);
+			if (socket?.Connected != true)
 			{
 				return LastError = S7Consts.errTCPNotConnected;
 			}
 			try
 			{
-				TCPSocket.Send(Buffer, Size, SocketFlags.None);
+				socket.Send(Buffer, Size, SocketFlags.None);
 			}
 			catch (SocketException ex) when (ex.SocketErrorCode == SocketError.TimedOut)
 			{
@@ -144,14 +180,10 @@ namespace S7CommPlusDriver
 			return LastError = 0;
 		}
 
-		public bool Connected
-		{
-			get
-			{
-				return (TCPSocket != null) && (TCPSocket.Connected);
-			}
-		}
+		/// <summary>Whether the stable socket snapshot still reports a connection.</summary>
+		public bool Connected => Volatile.Read(ref TCPSocket)?.Connected == true;
 
+		/// <summary>The configured socket read timeout in milliseconds.</summary>
 		public int ReadTimeout
 		{
 			get
@@ -161,13 +193,20 @@ namespace S7CommPlusDriver
 			set
 			{
 				_ReadTimeout = value;
-				if (TCPSocket != null)
+				var socket = Volatile.Read(ref TCPSocket);
+				try
 				{
-					TCPSocket.ReceiveTimeout = value;
+					if (socket != null)
+						socket.ReceiveTimeout = value;
+				}
+				catch (ObjectDisposedException) when (Volatile.Read(ref _closed) != 0)
+				{
+					// A concurrent abort removed the socket after this snapshot.
 				}
 			}
 		}
 
+		/// <summary>The configured socket write timeout in milliseconds.</summary>
 		public int WriteTimeout
 		{
 			get
@@ -177,9 +216,15 @@ namespace S7CommPlusDriver
 			set
 			{
 				_WriteTimeout = value;
-				if (TCPSocket != null)
+				var socket = Volatile.Read(ref TCPSocket);
+				try
 				{
-					TCPSocket.SendTimeout = value;
+					if (socket != null)
+						socket.SendTimeout = value;
+				}
+				catch (ObjectDisposedException) when (Volatile.Read(ref _closed) != 0)
+				{
+					// A concurrent abort removed the socket after this snapshot.
 				}
 			}
 

@@ -1,3 +1,5 @@
+// Changed 2026-12-23 for 6.11.0-h1.4 (SCD-506): a value that cannot be decoded marks only its own tag
+// (S7Consts.itemErrValueNotDecodable); String, WString and String array headers are checked before use.
 using System;
 using System.Text;
 using System.Collections;
@@ -93,6 +95,63 @@ namespace S7CommPlusDriver.ClientApi
         }
 
         public abstract void ProcessReadResult(object obj, UInt64 error);
+
+        /// <summary>
+        /// Marks the tag as delivered by the PLC but not decodable: bad quality with
+        /// <see cref="S7Consts.itemErrValueNotDecodable"/> as read error. The previous value is kept.
+        /// </summary>
+        protected void MarkNotDecodable()
+        {
+            LastReadError = S7Consts.itemErrValueNotDecodable;
+            Quality = PlcTagQC.TAG_QUALITY_BAD;
+        }
+
+        /// <summary>
+        /// Applies one read or notification item and keeps a decoding failure inside this tag, so the other items of the
+        /// same response are still processed.
+        /// </summary>
+        /// <param name="value">The deserialized item value, or <see langword="null"/> when the item failed.</param>
+        /// <param name="error">The item error reported by the PLC, or zero.</param>
+        /// <returns>The effective item error: <paramref name="error"/>, or the decode error of this tag.</returns>
+        internal ulong ApplyReadResult(object value, ulong error)
+        {
+            if (error == 0 && value == null)
+            {
+                MarkNotDecodable();
+                return LastReadError;
+            }
+            try
+            {
+                ProcessReadResult(value, error);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                // The item is already deserialized, so the failure cannot affect the stream position. Only the type is traced.
+                Trace.WriteLine("ApplyReadResult(): value not decodable: " + ex.GetType().Name);
+                MarkNotDecodable();
+            }
+            return LastReadError;
+        }
+
+        /// <summary>
+        /// Completes an aggregate read with the same isolation as <see cref="ApplyReadResult"/>.
+        /// </summary>
+        /// <param name="itemError">The first element error, or zero when every element succeeded.</param>
+        /// <returns>The effective error of the aggregate.</returns>
+        internal ulong ApplyAggregateRead(ulong itemError)
+        {
+            try
+            {
+                CompleteAggregateRead(itemError);
+            }
+            catch (Exception ex) when (ex is not OutOfMemoryException)
+            {
+                Trace.WriteLine("ApplyAggregateRead(): value not decodable: " + ex.GetType().Name);
+                AggregateValue = null;
+                MarkNotDecodable();
+            }
+            return LastReadError;
+        }
 
         public virtual void ProcessWriteResult(UInt64 error)
         {
@@ -1246,12 +1305,18 @@ namespace S7CommPlusDriver.ClientApi
             if (CheckErrorAndType(error, valueObj, typeof(ValueUSIntArray)) == 0)
             {
                 var v = ((ValueUSIntArray)valueObj).GetValue();
-                int max_len = v[0];
+                // Header: maximum and actual length. A PLC program can leave an actual length above the maximum.
+                if (v.Length < 2 || v[1] > v[0] || v[1] + 2 > v.Length)
+                {
+                    MarkNotDecodable();
+                    return;
+                }
                 int act_len = v[1];
                 // IEC 61131-3 states ISO-646 IRV, with optional extensions like "Latin-1 Supplement".
                 // Siemens TIA-Portal gives warnings using other than 7 Bit ASCII characters.
                 // Let the user define his local encoding via SetStringEncoding().
-                Value = Encoding.GetEncoding(m_Encoding).GetString(v, 2, act_len);
+                // The delivered text is published even when it is longer than the declared capacity; writes still check it.
+                m_Value = Encoding.GetEncoding(m_Encoding).GetString(v, 2, act_len);
                 Quality = PlcTagQC.TAG_QUALITY_GOOD;
             }
             else
@@ -1752,12 +1817,18 @@ namespace S7CommPlusDriver.ClientApi
             if (CheckErrorAndType(error, valueObj, typeof(ValueUIntArray)) == 0)
             {
                 var v = ((ValueUIntArray)valueObj).GetValue();
-                ushort max_len = v[0];
+                // Header: maximum and actual length. A PLC program can leave an actual length above the maximum.
+                if (v.Length < 2 || v[1] > v[0] || v[1] + 2 > v.Length)
+                {
+                    MarkNotDecodable();
+                    return;
+                }
                 ushort act_len = v[1];
 
                 byte[] b = new byte[act_len * 2];
                 Buffer.BlockCopy(v, 4, b, 0, act_len * 2);
-                Value = Encoding.Unicode.GetString(b, 0, act_len * 2);
+                // The delivered text is published even when it is longer than the declared capacity; writes still check it.
+                m_Value = Encoding.Unicode.GetString(b, 0, act_len * 2);
                 Quality = PlcTagQC.TAG_QUALITY_GOOD;
             }
             else
@@ -1769,6 +1840,8 @@ namespace S7CommPlusDriver.ClientApi
         internal override PValue GetWriteValue()
         {
             // Must write the complete array of MaxLength of the string (plus two ushort for the header).
+            if (Value.Length > m_MaxLength)
+                throw new ArgumentOutOfRangeException(nameof(Value), "String exceeds its declared character capacity.");
             var b = new ushort[m_MaxLength + 2];
             b[0] = m_MaxLength;
             b[1] = (ushort)Value.Length;
@@ -2962,9 +3035,20 @@ namespace S7CommPlusDriver.ClientApi
                 List<string> strings = new List<string>();
                 var v = ((ValueUSIntArray)valueObj).GetValue();
                 int pos = 0;
+                // Every element carries the same maximum length; it is the element stride, so it must be plausible.
+                if (v.Length < 2 || v[0] == 0)
+                {
+                    MarkNotDecodable();
+                    return;
+                }
+                int max_len = v[0];
                 do
                 {
-                    int max_len = v[pos];
+                    if (pos + max_len + 2 > v.Length || v[pos] != max_len || v[pos + 1] > max_len)
+                    {
+                        MarkNotDecodable();
+                        return;
+                    }
                     int act_len = v[pos + 1];
                     // IEC 61131-3 states ISO-646 IRV, with optional extensions like "Latin-1 Supplement".
                     // Siemens TIA-Portal gives warnings using other than 7 Bit ASCII characters.
@@ -2974,7 +3058,7 @@ namespace S7CommPlusDriver.ClientApi
                     pos += max_len + 2;
 
                 } while (pos < v.Length);
-                Value = strings.ToArray();
+                m_Value = strings.ToArray();
                 Quality = PlcTagQC.TAG_QUALITY_GOOD;
             }
             else

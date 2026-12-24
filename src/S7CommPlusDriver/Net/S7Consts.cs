@@ -99,6 +99,10 @@ namespace S7CommPlusDriver
 		// satisfy ServerCertificateSha256Pin / ServerCertificateValidator, or pinning was requested on a backend that
 		// cannot enforce it. Not transient: reconnecting to the same server does not change its certificate.
 		public const int errTlsServerCertificateRejected = 0x03100006;
+		// Added 2026-12-23 for the 2WinScada H1 build (SCD-506, 6.11.0-h1.4): item error of a value the PLC delivered
+		// without an error, but whose content cannot be decoded for the tag's datatype (for example a String whose length
+		// byte exceeds its maximum). It affects one item only. ulong.MaxValue keeps meaning "no result returned".
+		public const ulong itemErrValueNotDecodable = 0xFFFFFFFFFFFFFFFE;
 		//------------------------------------------------------------------------------
 		//        PARAMS LIST FOR COMPATIBILITY WITH Snap7.net.cs           
 		//------------------------------------------------------------------------------

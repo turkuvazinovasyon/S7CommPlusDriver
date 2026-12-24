@@ -1,3 +1,4 @@
+// Changed 2026-12-23 for 6.11.0-h1.4 (SCD-506): a value that cannot be decoded marks only its own tag.
 using System;
 using System.Collections.Generic;
 
@@ -26,7 +27,7 @@ namespace S7CommPlusDriver.ClientApi
                 int idx = 0;
                 foreach (var tag in plcTags)
                 {
-                    tag.ProcessReadResult(values[idx], errors[idx]);
+                    tag.ApplyReadResult(values[idx], errors[idx]);
                     idx++;
                 }
             }

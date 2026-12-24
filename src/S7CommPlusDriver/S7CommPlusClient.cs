@@ -1,5 +1,7 @@
 // Modified 2026-12-17 for the 2WinScada H1 build (SCD-506, 6.11.0-h1.2): a connect attempt abandoned on timeout or
 // cancellation is marked in the options so its worker thread cannot write the observed server certificate later.
+// Changed 2026-12-21 for 6.11.0-h1.3 (SCD-516): session-bound operations, transport retirement and raw scalar write evidence.
+// Changed 2026-12-23 for 6.11.0-h1.4 (SCD-506): a value that cannot be decoded fails only its own item of a read.
 using Microsoft.Extensions.Logging;
 using S7CommPlusDriver.Alarming;
 using S7CommPlusDriver.ClientApi;
@@ -25,10 +27,17 @@ namespace S7CommPlusDriver
         private const uint ClassicBlobLocalId = 3;
         private const int CpuStopRequest = 1;
         private const int CpuRunRequest = 3;
+        private static long s_nextClientInstanceId;
+        private readonly long _clientInstanceId = AllocateClientInstanceId(ref s_nextClientInstanceId);
+        private long _connectionOrdinal;
+        private PhysicalSessionId _physicalSessionId;
         private readonly S7CommPlusClientOptions _options;
         private readonly Func<IS7CommPlusSession> _sessionFactory;
         private readonly SemaphoreSlim _operationGate = new SemaphoreSlim(1, 1);
         private readonly AsyncLocal<TimeSpan?> _operationTimeout = new AsyncLocal<TimeSpan?>();
+        private readonly S7CommPlusSendLifetime _sendLifetime = new S7CommPlusSendLifetime();
+        private readonly Action _beforeConnectedDispatch;
+        private S7CommPlusProtocolSession _transportSession;
         private IS7CommPlusSession _session;
         private bool _disposed;
         private S7CommPlusConnectionState _state = S7CommPlusConnectionState.Disconnected;
@@ -41,19 +50,81 @@ namespace S7CommPlusDriver
         {
         }
 
-        internal S7CommPlusClient(S7CommPlusClientOptions options, Func<IS7CommPlusSession> sessionFactory)
+        /// <summary>Creates a client with an injectable session and an optional controlled admission boundary.</summary>
+        /// <param name="options">Client configuration.</param>
+        /// <param name="sessionFactory">Factory for a physical protocol session.</param>
+        /// <param name="beforeConnectedDispatch">Lab callback before the worker revalidates the physical connection.</param>
+        internal S7CommPlusClient(S7CommPlusClientOptions options, Func<IS7CommPlusSession> sessionFactory,
+            Action beforeConnectedDispatch = null)
         {
             _options = options?.Clone() ?? throw new ArgumentNullException(nameof(options));
             _options.Validate();
             _sessionFactory = sessionFactory ?? throw new ArgumentNullException(nameof(sessionFactory));
+            _beforeConnectedDispatch = beforeConnectedDispatch;
         }
 
         public event EventHandler<S7CommPlusConnectionStateChangedEventArgs> ConnectionStateChanged;
         public event EventHandler<S7CommPlusCommunicationErrorEventArgs> CommunicationError;
 
         public S7CommPlusConnectionState State => _state;
-        public bool IsConnected => _session?.IsConnected == true && _state == S7CommPlusConnectionState.Connected;
+        /// <summary>Whether a usable physical session is currently connected.</summary>
+        public bool IsConnected => !_sendLifetime.IsClosed && Volatile.Read(ref _session)?.IsConnected == true
+            && _state == S7CommPlusConnectionState.Connected;
+
+        /// <summary>Observes permanent send shutdown and the retirement of already admitted sends.</summary>
+        /// <remarks>A close failure faults this task. Normal disconnect leaves the client reusable.</remarks>
+        public Task TransportShutdown => _sendLifetime.ClosedAndDrained;
+
+        /// <summary>Permanently retires this client and closes its socket without waiting on the operation or send locks.</summary>
+        /// <remarks>Call once from the owner. Await <see cref="TransportShutdown"/> for the shutdown outcome and
+        /// dispose the client after its workers have retired. Use a new client for any subsequent connection.</remarks>
+        public void AbortTransport()
+        {
+            if (!_sendLifetime.BeginClose())
+                return;
+
+            Exception failure = null;
+            try
+            {
+                var error = Volatile.Read(ref _transportSession)?.AbortTransport() ?? 0;
+                if (error != 0)
+                    failure = CreateException("AbortTransport", error);
+            }
+            catch (Exception error)
+            {
+                failure = error;
+            }
+            finally
+            {
+                _sendLifetime.EndClose(failure);
+            }
+        }
+
+        /// <summary>Reserves a process-local instance identity without wrapping at the upper bound.</summary>
+        /// <param name="counter">The last reserved identity.</param>
+        /// <returns>The next positive identity.</returns>
+        internal static long AllocateClientInstanceId(ref long counter)
+        {
+            while (true)
+            {
+                var previous = Interlocked.Read(ref counter);
+                var next = checked(previous + 1);
+                if (Interlocked.CompareExchange(ref counter, next, previous) == previous)
+                    return next;
+            }
+        }
         public S7CommPlusClientOptions Options => _options.Clone();
+
+        /// <summary>Gets the latest connected session identity, or null when the client has no active session.</summary>
+        /// <remarks>Pass this snapshot as the expected identity so the operation can validate it again at dispatch.</remarks>
+        public PhysicalSessionId CurrentPhysicalSessionId
+        {
+            get
+            {
+                var identity = Volatile.Read(ref _physicalSessionId);
+                return IsConnected && ReferenceEquals(identity, Volatile.Read(ref _physicalSessionId)) ? identity : null;
+            }
+        }
 
         /// <summary>
         /// Gets the most recent trace operation diagnostic produced by the active protocol session.
@@ -662,14 +733,43 @@ namespace S7CommPlusDriver
                 cancellationToken).ConfigureAwait(false);
         }
 
+        /// <summary>Reads the CPU state using the client's normal connection and retry policy.</summary>
+        /// <param name="cancellationToken">Cancels the wait for the PLC response.</param>
+        /// <returns>The CPU state reported by the PLC.</returns>
         public Task<S7CommPlusCpuState> GetCpuStateAsync(CancellationToken cancellationToken = default)
         {
-            return ExecuteReadOperationAsync("GetCpuState", session =>
-            {
-                var error = session.GetCpuState(out var cpuState);
-                ThrowIfError("GetCpuState", error);
-                return cpuState;
-            }, cancellationToken);
+            return ExecuteReadOperationAsync("GetCpuState", GetCpuState, cancellationToken);
+        }
+
+        /// <summary>Reads CPU state using only the expected connection.</summary>
+        /// <param name="expected">Identity captured from the connected client.</param>
+        /// <param name="cancellationToken">Cancels the wait for the gate or the PLC response.</param>
+        /// <returns>The CPU state reported on that connection.</returns>
+        /// <exception cref="ArgumentNullException">The expected identity is null.</exception>
+        /// <exception cref="S7CommPlusPhysicalSessionException">The expected connection cannot be used.</exception>
+        public Task<S7CommPlusCpuState> GetConnectedCpuStateAsync(PhysicalSessionId expected, CancellationToken cancellationToken = default)
+        {
+            return BeginConnectedCpuState(expected, cancellationToken).Result;
+        }
+
+        /// <summary>Starts a CPU read with result, worker and permanent shutdown observations.</summary>
+        /// <param name="expected">Identity of the required physical session.</param>
+        /// <param name="cancellationToken">Cancels the caller's wait and pending dispatch.</param>
+        /// <returns>The observation for this CPU read.</returns>
+        public S7CommPlusPhysicalOperation<S7CommPlusCpuState> BeginConnectedCpuState(
+            PhysicalSessionId expected, CancellationToken cancellationToken = default)
+        {
+            return BeginConnectedOperation("GetCpuState", expected, GetCpuState, cancellationToken);
+        }
+
+        /// <summary>Runs the existing CPU metadata read on the selected protocol session.</summary>
+        /// <param name="session">Protocol session chosen by the operation dispatcher.</param>
+        /// <returns>The CPU state on that session.</returns>
+        private S7CommPlusCpuState GetCpuState(IS7CommPlusSession session)
+        {
+            var error = session.GetCpuState(out var cpuState);
+            ThrowIfError("GetCpuState", error);
+            return cpuState;
         }
 
         public Task<S7CommPlusCpuCycleTime> GetCpuCycleTimeAsync(CancellationToken cancellationToken = default)
@@ -1521,7 +1621,21 @@ namespace S7CommPlusDriver
             }, cancellationToken);
         }
 
+        /// <summary>Reads resolved tags using the client's normal connection and retry policy.</summary>
+        /// <param name="tags">Resolved tag accessors to update from the response.</param>
+        /// <param name="cancellationToken">Cancels the wait for the gate or PLC response.</param>
+        /// <returns>The read result for each tag.</returns>
         public Task<S7CommPlusBatchResult<S7CommPlusTagReadResult>> ReadAsync(IEnumerable<PlcTag> tags, CancellationToken cancellationToken = default)
+        {
+            return ReadTagsAsync(tags, cancellationToken);
+        }
+
+        /// <summary>Reads resolved tags and applies the result to their accessors.</summary>
+        /// <param name="tags">Resolved tags to read.</param>
+        /// <param name="cancellationToken">Cancels the wait for the gate or PLC response.</param>
+        /// <returns>The read result for each tag.</returns>
+        private Task<S7CommPlusBatchResult<S7CommPlusTagReadResult>> ReadTagsAsync(
+            IEnumerable<PlcTag> tags, CancellationToken cancellationToken)
         {
             if (tags == null)
             {
@@ -1538,42 +1652,144 @@ namespace S7CommPlusDriver
                 return Task.FromResult(new S7CommPlusBatchResult<S7CommPlusTagReadResult>(Array.Empty<S7CommPlusTagReadResult>()));
             }
 
-            return ExecuteReadOperationAsync("ReadTags", session =>
+            return ExecuteOperationAsync("ReadTags", allowReconnect: true, session => ReadTagResults(session, tagList),
+                _options.RequestTimeout, cancellationToken);
+        }
+
+        /// <summary>Reads the resolved tags and updates their accessors from the projected result.</summary>
+        /// <param name="session">The selected physical protocol session.</param>
+        /// <param name="tagList">Resolved tags whose values are requested.</param>
+        /// <returns>Read results aligned with the requested tags.</returns>
+        private S7CommPlusBatchResult<S7CommPlusTagReadResult> ReadTagResults(IS7CommPlusSession session, IReadOnlyList<PlcTag> tagList)
+        {
+            var requestTags = ExpandAggregateTags(tagList);
+            var (values, itemErrors) = ReadTagValuesInBatches(session, requestTags);
+            var items = new List<S7CommPlusTagReadResult>(tagList.Count);
+            var requestIndex = 0;
+            foreach (var tag in tagList)
             {
-                var requestTags = ExpandAggregateTags(tagList);
-                var (values, itemErrors) = ReadTagValuesInBatches(session, requestTags);
-                var items = new List<S7CommPlusTagReadResult>(tagList.Count);
-                var requestIndex = 0;
-                foreach (var tag in tagList)
+                var aggregateError = 0UL;
+                if (tag.AggregateElements.Count == 0)
                 {
-                    var aggregateError = 0UL;
-                    if (tag.AggregateElements.Count == 0)
+                    var value = requestIndex < values.Count ? values[requestIndex] : null;
+                    var itemError = requestIndex < itemErrors.Count ? itemErrors[requestIndex] : ulong.MaxValue;
+                    aggregateError = tag.ApplyReadResult(value, itemError);
+                    requestIndex++;
+                }
+                else
+                {
+                    foreach (var elementTag in tag.AggregateElements)
                     {
                         var value = requestIndex < values.Count ? values[requestIndex] : null;
                         var itemError = requestIndex < itemErrors.Count ? itemErrors[requestIndex] : ulong.MaxValue;
-                        tag.ProcessReadResult(value, itemError);
-                        aggregateError = itemError;
+                        var elementError = elementTag.ApplyReadResult(value, itemError);
+                        if (elementError == 0 && elementTag.Quality != PlcTagQC.TAG_QUALITY_GOOD)
+                        {
+                            // The element kept its previous value (for example another datatype was delivered).
+                            elementError = S7Consts.itemErrValueNotDecodable;
+                        }
+                        if (aggregateError == 0 && elementError != 0)
+                        {
+                            aggregateError = elementError;
+                        }
                         requestIndex++;
                     }
-                    else
-                    {
-                        foreach (var elementTag in tag.AggregateElements)
-                        {
-                            var value = requestIndex < values.Count ? values[requestIndex] : null;
-                            var itemError = requestIndex < itemErrors.Count ? itemErrors[requestIndex] : ulong.MaxValue;
-                            elementTag.ProcessReadResult(value, itemError);
-                            if (aggregateError == 0 && itemError != 0)
-                            {
-                                aggregateError = itemError;
-                            }
-                            requestIndex++;
-                        }
-                        tag.CompleteAggregateRead(aggregateError);
-                    }
-                    items.Add(new S7CommPlusTagReadResult(tag, aggregateError));
+                    aggregateError = tag.ApplyAggregateRead(aggregateError);
                 }
-                return new S7CommPlusBatchResult<S7CommPlusTagReadResult>(items);
-            }, cancellationToken);
+                items.Add(new S7CommPlusTagReadResult(tag, aggregateError));
+            }
+            return new S7CommPlusBatchResult<S7CommPlusTagReadResult>(items);
+        }
+
+        /// <summary>Reads one resolved scalar tag using only the expected connection.</summary>
+        /// <param name="tag">Resolved scalar tag whose value and quality are updated by the read.</param>
+        /// <param name="expected">Identity of the connection used for the write.</param>
+        /// <param name="cancellationToken">Cancels the wait for the gate or the PLC response.</param>
+        /// <returns>The read result for the tag.</returns>
+        /// <exception cref="ArgumentNullException">The tag or expected identity is null.</exception>
+        /// <exception cref="ArgumentException">The tag is an aggregate accessor.</exception>
+        /// <exception cref="S7CommPlusPhysicalSessionException">The expected connection cannot be used.</exception>
+        public async Task<S7CommPlusTagReadResult> ReadConnectedTagAsync(
+            PlcTag tag, PhysicalSessionId expected, CancellationToken cancellationToken = default)
+        {
+            return await BeginReadConnectedTag(tag, expected, cancellationToken).Result.ConfigureAwait(false);
+        }
+
+        /// <summary>Starts a scalar read with result, worker and permanent shutdown observations.</summary>
+        /// <param name="tag">Resolved scalar tag whose value is requested.</param>
+        /// <param name="expected">Identity of the required physical session.</param>
+        /// <param name="cancellationToken">Cancels the caller's wait and pending dispatch.</param>
+        /// <returns>The observation for this scalar read.</returns>
+        public S7CommPlusPhysicalOperation<S7CommPlusTagReadResult> BeginReadConnectedTag(
+            PlcTag tag, PhysicalSessionId expected, CancellationToken cancellationToken = default)
+        {
+            ValidateConnectedTag(tag);
+            return BeginConnectedOperation("ReadTags", expected,
+                session => ReadTagResults(session, new[] { tag }).Items[0], cancellationToken);
+        }
+
+        /// <summary>Writes one resolved scalar tag using only the expected connection.</summary>
+        /// <param name="tag">Resolved scalar tag containing the value to write.</param>
+        /// <param name="expected">Identity captured with the evidence authorizing the call.</param>
+        /// <param name="cancellationToken">Cancels the wait for the gate or the PLC response.</param>
+        /// <returns>The existing projected result for the tag.</returns>
+        /// <exception cref="ArgumentNullException">The tag or expected identity is null.</exception>
+        /// <exception cref="ArgumentException">The tag is an aggregate accessor.</exception>
+        /// <exception cref="S7CommPlusWriteDisabledException">The client was configured with writes disabled.</exception>
+        /// <exception cref="S7CommPlusPhysicalSessionException">The expected connection cannot be used.</exception>
+        public async Task<S7CommPlusWriteResult> WriteConnectedTagAsync(
+            PlcTag tag, PhysicalSessionId expected, CancellationToken cancellationToken = default)
+        {
+            return await BeginWriteConnectedTag(tag, expected, cancellationToken).Result.ConfigureAwait(false);
+        }
+
+        /// <summary>Starts a scalar write and observes its existing projected result and physical lifetime.</summary>
+        /// <param name="tag">Resolved scalar tag and value to write.</param>
+        /// <param name="expected">Identity of the required physical session.</param>
+        /// <param name="cancellationToken">Cancels the caller's wait and pending dispatch.</param>
+        /// <returns>The observation for this scalar write.</returns>
+        public S7CommPlusPhysicalOperation<S7CommPlusWriteResult> BeginWriteConnectedTag(
+            PlcTag tag, PhysicalSessionId expected, CancellationToken cancellationToken = default)
+        {
+            ValidateConnectedTag(tag);
+            return BeginConnectedOperation("WriteTags", expected, session =>
+            {
+                var tags = new[] { tag };
+                return ApplyWriteResults(tags, WriteTagBatch(session, PrepareWriteTags(tags), 0)).Items[0];
+            }, cancellationToken, requiresWrite: true);
+        }
+
+        /// <summary>Starts one scalar write and returns its raw response evidence without projecting item results.</summary>
+        /// <param name="tag">Resolved scalar tag and value to write.</param>
+        /// <param name="expected">Identity of the required physical session.</param>
+        /// <param name="cancellationToken">Cancels the caller's wait and pending dispatch.</param>
+        /// <returns>The observation for one write exchange. Do not call the projected write API for the same attempt.</returns>
+        public S7CommPlusPhysicalOperation<S7CommPlusWriteEvidence> BeginWriteConnectedTagWithEvidence(
+            PlcTag tag, PhysicalSessionId expected, CancellationToken cancellationToken = default)
+        {
+            ValidateConnectedTag(tag);
+            return BeginConnectedOperation("WriteTags", expected, session =>
+            {
+                if (session is not S7CommPlusProtocolSession protocol)
+                    throw new NotSupportedException("The current session cannot provide raw write evidence.");
+
+                return protocol.WriteScalarWithEvidence(tag.Address, tag.GetWriteValue());
+            }, cancellationToken, requiresWrite: true);
+        }
+
+        /// <summary>Checks the scalar-only contract before selecting any protocol session.</summary>
+        /// <param name="tag">The resolved tag passed to a session-bound operation.</param>
+        private static void ValidateConnectedTag(PlcTag tag)
+        {
+            if (tag == null)
+            {
+                throw new ArgumentNullException(nameof(tag));
+            }
+
+            if (tag.AggregateElements.Count != 0)
+            {
+                throw new ArgumentException("This operation requires a scalar tag.", nameof(tag));
+            }
         }
 
         internal Task<S7CommPlusBatchResult<S7CommPlusWriteResult>> WriteAsync(IEnumerable<ItemAddress> addresses, IEnumerable<PValue> values, CancellationToken cancellationToken = default)
@@ -1633,6 +1849,12 @@ namespace S7CommPlusDriver
             return WriteAsyncCore(tags, progress, perBatchTimeout: true, cancellationToken);
         }
 
+        /// <summary>Prepares and dispatches writes with the selected batching and connection policy.</summary>
+        /// <param name="tags">Resolved tags containing the requested values.</param>
+        /// <param name="progress">Optional observer of the batch progress.</param>
+        /// <param name="perBatchTimeout">Whether each batch receives a separate timeout.</param>
+        /// <param name="cancellationToken">Cancels the wait for the gate or PLC response.</param>
+        /// <returns>The projected write result for each tag.</returns>
         private Task<S7CommPlusBatchResult<S7CommPlusWriteResult>> WriteAsyncCore(
             IEnumerable<PlcTag> tags,
             IProgress<S7CommPlusWriteProgress> progress,
@@ -1888,6 +2110,7 @@ namespace S7CommPlusDriver
             finally
             {
                 _disposed = true;
+                AbortTransport();
                 _operationGate.Dispose();
             }
         }
@@ -1940,16 +2163,33 @@ namespace S7CommPlusDriver
             }, cancellationToken).ConfigureAwait(false);
         }
 
-        private Task<T> ExecuteWriteOperationAsync<T>(string operation, Func<IS7CommPlusSession, T> operationFunc, CancellationToken cancellationToken)
+        /// <summary>Checks local write permission and dispatches without retrying a write.</summary>
+        /// <typeparam name="T">Type returned by the operation.</typeparam>
+        /// <param name="operation">Name of the operation.</param>
+        /// <param name="operationFunc">Protocol action on the selected session.</param>
+        /// <param name="cancellationToken">Cancels the wait for the gate or PLC response.</param>
+        /// <returns>The operation's result.</returns>
+        private Task<T> ExecuteWriteOperationAsync<T>(string operation, Func<IS7CommPlusSession, T> operationFunc,
+            CancellationToken cancellationToken)
         {
             if (!_options.WriteEnabled)
             {
                 throw new S7CommPlusWriteDisabledException(Endpoint);
             }
-            return ExecuteOperationAsync(operation, allowReconnect: false, operationFunc, _options.RequestTimeout, cancellationToken);
+            return ExecuteOperationAsync(operation, allowReconnect: false, operationFunc, _options.RequestTimeout,
+                cancellationToken);
         }
 
-        private async Task<T> ExecuteOperationAsync<T>(string operation, bool allowReconnect, Func<IS7CommPlusSession, T> operationFunc, TimeSpan timeout, CancellationToken cancellationToken)
+        /// <summary>Serializes an operation and applies its connection and retry policy.</summary>
+        /// <typeparam name="T">Type returned by the operation.</typeparam>
+        /// <param name="operation">Name used for errors and diagnostics.</param>
+        /// <param name="allowReconnect">Allows the stock retry policy for the operation.</param>
+        /// <param name="operationFunc">Protocol action on the selected session.</param>
+        /// <param name="timeout">Default request deadline.</param>
+        /// <param name="cancellationToken">Cancels the wait for the gate or PLC response.</param>
+        /// <returns>The operation's result.</returns>
+        private async Task<T> ExecuteOperationAsync<T>(string operation, bool allowReconnect,
+            Func<IS7CommPlusSession, T> operationFunc, TimeSpan timeout, CancellationToken cancellationToken)
         {
             ThrowIfDisposed();
             var effectiveTimeout = _operationTimeout.Value ?? timeout;
@@ -1969,7 +2209,7 @@ namespace S7CommPlusDriver
                     return await RunOperationAttemptAsync(operation, operationFunc, effectiveTimeout, cancellationToken).ConfigureAwait(false);
                 }
             }
-            catch (S7CommPlusException ex)
+            catch (S7CommPlusException ex) when (ex is not S7CommPlusPhysicalSessionException)
             {
                 RaiseCommunicationError(ex);
                 if (ex.IsTransient)
@@ -1981,6 +2221,130 @@ namespace S7CommPlusDriver
             finally
             {
                 _operationGate.Release();
+            }
+        }
+
+        /// <summary>Creates the observation before attempting admission to the serialized worker.</summary>
+        /// <typeparam name="T">The operation result type.</typeparam>
+        /// <param name="operation">Name used in errors and diagnostics.</param>
+        /// <param name="expected">Identity required for admission and dispatch.</param>
+        /// <param name="operationFunc">Work on the admitted physical session.</param>
+        /// <param name="cancellationToken">Cancels admission or the caller's response wait.</param>
+        /// <param name="requiresWrite">Whether the operation requires local write permission.</param>
+        /// <returns>The immediately available observation.</returns>
+        private S7CommPlusPhysicalOperation<T> BeginConnectedOperation<T>(
+            string operation, PhysicalSessionId expected, Func<IS7CommPlusSession, T> operationFunc,
+            CancellationToken cancellationToken, bool requiresWrite = false)
+        {
+            if (expected == null)
+                throw new ArgumentNullException(nameof(expected));
+
+            var observation = new S7CommPlusPhysicalOperation<T>(TransportShutdown);
+            _ = RunConnectedOperationAsync(observation, operation, expected, operationFunc,
+                _operationTimeout.Value ?? _options.RequestTimeout, cancellationToken, requiresWrite);
+            return observation;
+        }
+
+        /// <summary>Publishes the functional deadline independently while retaining the operation gate until retirement.</summary>
+        /// <typeparam name="T">The operation result type.</typeparam>
+        /// <param name="observation">Destination for the result, worker status and byte count.</param>
+        /// <param name="operation">Name used in errors and diagnostics.</param>
+        /// <param name="expected">Identity required for admission and dispatch.</param>
+        /// <param name="operationFunc">Work on the admitted physical session.</param>
+        /// <param name="timeout">Caller and protocol request deadline after admission.</param>
+        /// <param name="cancellationToken">Cancels admission or the caller's response wait.</param>
+        /// <param name="requiresWrite">Whether the operation requires local write permission.</param>
+        /// <returns>A task that finishes after publishing the worker's retirement.</returns>
+        private async Task RunConnectedOperationAsync<T>(
+            S7CommPlusPhysicalOperation<T> observation, string operation, PhysicalSessionId expected,
+            Func<IS7CommPlusSession, T> operationFunc, TimeSpan timeout, CancellationToken cancellationToken,
+            bool requiresWrite)
+        {
+            bool gateHeld = false;
+            Exception failure = null;
+            try
+            {
+                ThrowIfDisposed();
+                if (requiresWrite && !_options.WriteEnabled)
+                    throw new S7CommPlusWriteDisabledException(Endpoint);
+
+                await _operationGate.WaitAsync(cancellationToken).ConfigureAwait(false);
+                gateHeld = true;
+                RequirePhysicalSession(operation, expected);
+                var session = _session;
+                var timeoutMilliseconds = ValidateOperationTimeout(timeout);
+                using var dispatchCancellation = CancellationTokenSource.CreateLinkedTokenSource(cancellationToken);
+                var worker = Task.Run(() =>
+                {
+                    _beforeConnectedDispatch?.Invoke();
+                    RequirePhysicalSession(operation, expected);
+                    dispatchCancellation.Token.ThrowIfCancellationRequested();
+                    var previousTimeout = session.RequestTimeoutMilliseconds;
+                    var previousCounter = PhysicalOperationBytes.Current;
+                    PhysicalOperationBytes.Current = observation.Bytes;
+                    try
+                    {
+                        if (previousTimeout != timeoutMilliseconds)
+                            session.SetRequestTimeout(timeoutMilliseconds);
+                        return operationFunc(session);
+                    }
+                    finally
+                    {
+                        PhysicalOperationBytes.Current = previousCounter;
+                        if (previousTimeout != timeoutMilliseconds && session.IsConnected)
+                            session.SetRequestTimeout(previousTimeout);
+                    }
+                });
+
+                try
+                {
+                    observation.SetResult(await WaitForOperationAsync(operation, worker, timeout, cancellationToken).ConfigureAwait(false));
+                }
+                catch (Exception error)
+                {
+                    dispatchCancellation.Cancel();
+                    observation.SetResultError(error);
+                    if (error is S7CommPlusException protocolError && error is not S7CommPlusPhysicalSessionException)
+                    {
+                        RaiseCommunicationError(protocolError);
+                        if (protocolError.IsTransient)
+                            SetState(S7CommPlusConnectionState.Faulted, protocolError);
+                    }
+                }
+                finally
+                {
+                    // The gate covers the actual worker, including all timeout restoration and result projection.
+                    await worker.ConfigureAwait(false);
+                }
+            }
+            catch (Exception error)
+            {
+                failure = error;
+                observation.SetResultError(error);
+            }
+            finally
+            {
+                if (gateHeld)
+                    _operationGate.Release();
+                observation.SetWorkerCompletion(failure);
+            }
+        }
+
+        /// <summary>Rejects local admission unless both components match the current live connection.</summary>
+        /// <param name="operation">Name used in the rejection.</param>
+        /// <param name="expected">Connection identity required by the caller.</param>
+        /// <exception cref="S7CommPlusPhysicalSessionException">The current connection is absent or differs from the expected identity.</exception>
+        private void RequirePhysicalSession(string operation, PhysicalSessionId expected)
+        {
+            var current = CurrentPhysicalSessionId;
+            if (current == null)
+            {
+                throw new S7CommPlusPhysicalSessionException(operation, Endpoint, S7CommPlusPhysicalSessionFailure.NotConnected);
+            }
+
+            if (current != expected)
+            {
+                throw new S7CommPlusPhysicalSessionException(operation, Endpoint, S7CommPlusPhysicalSessionFailure.SessionMismatch);
             }
         }
 
@@ -2033,7 +2397,7 @@ namespace S7CommPlusDriver
 
         private async Task EnsureConnectedCoreAsync(CancellationToken cancellationToken)
         {
-            if (_session?.IsConnected == true && _state == S7CommPlusConnectionState.Connected)
+            if (IsConnected)
             {
                 return;
             }
@@ -2041,15 +2405,30 @@ namespace S7CommPlusDriver
             await ConnectCoreAsync(S7CommPlusConnectionState.Connecting, cancellationToken).ConfigureAwait(false);
         }
 
+        /// <summary>Establishes a new protocol session and publishes its identity after successful setup.</summary>
+        /// <param name="connectingState">State to expose while the connection attempt is running.</param>
+        /// <param name="cancellationToken">Cancels the wait for setup.</param>
         private async Task ConnectCoreAsync(S7CommPlusConnectionState connectingState, CancellationToken cancellationToken)
         {
-            if (_session?.IsConnected == true && _state == S7CommPlusConnectionState.Connected)
+            if (IsConnected)
             {
                 return;
             }
 
+            if (_sendLifetime.IsClosed)
+                ThrowIfError("Connect", S7Consts.errTCPNotConnected);
+
+            Volatile.Write(ref _physicalSessionId, null);
             SetState(connectingState);
-            _session = _sessionFactory();
+            var session = _sessionFactory();
+            if (session is S7CommPlusProtocolSession protocol)
+            {
+                protocol.SetSendLifetime(_sendLifetime);
+                Volatile.Write(ref _transportSession, protocol);
+            }
+            Volatile.Write(ref _session, session);
+            if (_sendLifetime.IsClosed)
+                ThrowIfError("Connect", S7Consts.errTCPNotConnected);
             _options.Logger.LogInformation("Connecting to PLC {Endpoint}.", Endpoint);
 
             var connectOperationTimeout = _options.SecurityMode == S7CommPlusSecurityMode.Auto
@@ -2058,7 +2437,7 @@ namespace S7CommPlusDriver
             int error;
             try
             {
-                error = await RunWithTimeoutAsync("Connect", () => _session.Connect(_options), connectOperationTimeout, cancellationToken).ConfigureAwait(false);
+                error = await RunWithTimeoutAsync("Connect", () => session.Connect(_options), connectOperationTimeout, cancellationToken).ConfigureAwait(false);
             }
             catch (Exception)
             {
@@ -2076,7 +2455,12 @@ namespace S7CommPlusDriver
                 throw exception;
             }
 
+            if (_sendLifetime.IsClosed)
+                ThrowIfError("Connect", S7Consts.errTCPNotConnected);
+
             ApplyNegotiatedCommunicationResourceLimits();
+            var identity = new PhysicalSessionId(_clientInstanceId, checked(++_connectionOrdinal));
+            Volatile.Write(ref _physicalSessionId, identity);
             SetState(S7CommPlusConnectionState.Connected);
             _options.Logger.LogInformation("Connected to PLC {Endpoint}.", Endpoint);
         }
@@ -2107,6 +2491,8 @@ namespace S7CommPlusDriver
             await ConnectCoreAsync(S7CommPlusConnectionState.Reconnecting, cancellationToken).ConfigureAwait(false);
         }
 
+        /// <summary>Invalidates the published connection and closes its protocol session.</summary>
+        /// <param name="cancellationToken">Cancels the wait for the disconnect exchange.</param>
         private async Task DisconnectCoreAsync(CancellationToken cancellationToken)
         {
             if (_session == null && _state == S7CommPlusConnectionState.Disconnected)
@@ -2114,6 +2500,7 @@ namespace S7CommPlusDriver
                 return;
             }
 
+            Volatile.Write(ref _physicalSessionId, null);
             SetState(S7CommPlusConnectionState.Disconnecting);
             var session = _session;
             _session = null;
@@ -2575,11 +2962,28 @@ namespace S7CommPlusDriver
             }
         }
 
-        private async Task<T> RunWithTimeoutAsync<T>(string operation, Func<T> func, TimeSpan timeout, CancellationToken cancellationToken)
+        /// <summary>Runs a stock synchronous protocol operation with a caller-side deadline.</summary>
+        /// <typeparam name="T">The operation result type.</typeparam>
+        /// <param name="operation">Name used in errors.</param>
+        /// <param name="func">Synchronous protocol work.</param>
+        /// <param name="timeout">Caller deadline.</param>
+        /// <param name="cancellationToken">Cancels the caller's wait.</param>
+        /// <returns>The completed operation result.</returns>
+        private Task<T> RunWithTimeoutAsync<T>(string operation, Func<T> func, TimeSpan timeout, CancellationToken cancellationToken)
+            => WaitForOperationAsync(operation, Task.Run(func), timeout, cancellationToken);
+
+        /// <summary>Applies the existing caller-side timeout and error mapping to a worker task.</summary>
+        /// <typeparam name="T">The operation result type.</typeparam>
+        /// <param name="operation">Name used in errors.</param>
+        /// <param name="worker">The already scheduled work.</param>
+        /// <param name="timeout">Caller deadline.</param>
+        /// <param name="cancellationToken">Cancels the caller's wait.</param>
+        /// <returns>The completed operation result.</returns>
+        private async Task<T> WaitForOperationAsync<T>(string operation, Task<T> worker, TimeSpan timeout, CancellationToken cancellationToken)
         {
             try
             {
-                return await RuntimeCompatibility.WaitAsync(Task.Run(func), timeout, cancellationToken).ConfigureAwait(false);
+                return await RuntimeCompatibility.WaitAsync(worker, timeout, cancellationToken).ConfigureAwait(false);
             }
             catch (TimeoutException ex)
             {

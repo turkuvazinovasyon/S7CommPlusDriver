@@ -10,6 +10,9 @@
  * it under the terms of the GNU Lesser General Public License as
  * published by the Free Software Foundation, either version 3 of the
  * License, or (at your option) any later version.
+ *
+ * Changed 2026-12-23 for 6.11.0-h1.4 (SCD-506): a value that cannot be
+ * decoded marks only its own tag.
  /****************************************************************************/
 #endregion
 
@@ -202,7 +205,7 @@ namespace S7CommPlusDriver
                     {
                         System.Diagnostics.Trace.WriteLine("---> key=" + v.Key + " value=" + v.Value.ToString());
                         // Notification item errors are one-byte return codes; tag read errors use the 64-bit PLC return value space.
-                        state.SubscribedTags[v.Key].ProcessReadResult(v.Value, 0);
+                        state.SubscribedTags[v.Key].ApplyReadResult(v.Value, 0);
                     }
 
                     if (noti.NotificationCreditTick >= state.NextCreditLimit - 1) // Set new limit one tick before it expires, to get a constant flow of data
@@ -237,7 +240,7 @@ namespace S7CommPlusDriver
             {
                 if (state.SubscribedTags.TryGetValue(value.Key, out var tag))
                 {
-                    tag.ProcessReadResult(value.Value, 0);
+                    tag.ApplyReadResult(value.Value, 0);
                 }
             }
 
@@ -245,7 +248,7 @@ namespace S7CommPlusDriver
             {
                 if (state.SubscribedTags.TryGetValue(returnValue.Key, out var tag))
                 {
-                    tag.ProcessReadResult(null, returnValue.Value);
+                    tag.ApplyReadResult(null, returnValue.Value);
                 }
             }
 

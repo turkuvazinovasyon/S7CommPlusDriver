@@ -11,6 +11,7 @@
  * Changed 2026-12-17 for 6.11.0-h1.2 (review r1): a server that presents the
  * pinned certificate but fails the handshake signature/Finished check
  * (decrypt_error) is reported as a certificate rejection as well.
+ * Changed 2026-12-21 for 6.11.0-h1.3 (SCD-516): physical send admission and transport abort.
  *
  /****************************************************************************/
 #endregion
@@ -474,6 +475,20 @@ namespace S7CommPlusDriver
 		private byte LastPDUType;
 		private byte[] PDU = new byte[2048];
 		private IS7Transport Socket = null;
+		private S7CommPlusSendLifetime _sendLifetime;
+
+		/// <summary>Attaches the owning client's permanent send admission before starting I/O.</summary>
+		/// <param name="lifetime">The high-level client's shared send state.</param>
+		internal void SetSendLifetime(S7CommPlusSendLifetime lifetime) => _sendLifetime = lifetime;
+
+		/// <summary>Detaches and closes the transport without joining the receive thread or disposing TLS.</summary>
+		/// <returns>The socket close result. Normal session disposal still owns TLS and thread cleanup.</returns>
+		internal int AbortTransport()
+		{
+			m_runThread_DoStop = true;
+			var socket = Interlocked.Exchange(ref Socket, null);
+			return socket is SocketS7Transport managed ? managed.Abort() : socket?.Close() ?? 0;
+		}
 		private readonly Func<IS7Transport> _transportFactory;
 		private int Time_ms = 0;
 
@@ -525,10 +540,23 @@ namespace S7CommPlusDriver
 		/// <param name="Len">Number of bytes to transmit.</param>
 		private void SendPacket(byte[] Buffer, int Len)
 		{
-			var socket = Socket;
-			_LastError = socket != null
-				? socket.Send(Buffer, Len)
-				: S7Consts.errTCPNotConnected;
+			var socket = Volatile.Read(ref Socket);
+			var lifetime = _sendLifetime;
+			if (socket?.Connected != true || (lifetime != null && !lifetime.TryBeginSend()))
+			{
+				_LastError = S7Consts.errTCPNotConnected;
+				return;
+			}
+
+			try
+			{
+				PhysicalOperationBytes.Current?.Add(Len);
+				_LastError = socket.Send(Buffer, Len);
+			}
+			finally
+			{
+				lifetime?.EndSend();
+			}
 		}
 
 		private void SendPacket(byte[] Buffer)
@@ -539,12 +567,26 @@ namespace S7CommPlusDriver
 				_LastError = S7Consts.errTCPNotConnected;
 		}
 
+		/// <summary>Sends a protocol payload using the active TLS connector or the ISO transport.</summary>
+		/// <param name="Buffer">The protocol payload.</param>
 		public void Send(byte[] Buffer)
 		{
 			_LastError = 0;
+			if (_sendLifetime?.IsClosed == true)
+			{
+				_LastError = S7Consts.errTCPNotConnected;
+				return;
+			}
+
 			if (m_SslActive)
 			{
-				m_sslconn.Write(Buffer, Buffer.Length);
+				var connector = Volatile.Read(ref m_sslconn);
+				if (connector == null)
+				{
+					_LastError = S7Consts.errTCPNotConnected;
+					return;
+				}
+				connector.Write(Buffer, Buffer.Length);
 			}
 			else
 			{
@@ -765,9 +807,14 @@ namespace S7CommPlusDriver
 			}
 		}
 
+		/// <summary>Establishes ISO-on-TCP while this client's transport admits sends.</summary>
+		/// <returns>The connection status code.</returns>
 		public int Connect()
 		{
 			// A timed-out disconnect must finish before this instance can be reused.
+			if (_sendLifetime?.IsClosed == true)
+				return S7Consts.errTCPNotConnected;
+
 			if (m_runThread != null && m_runThread.IsAlive)
 				return Connected && !m_runThread_DoStop ? 0 : S7Consts.errCliDestroying;
 			_LastError = 0;
@@ -778,6 +825,11 @@ namespace S7CommPlusDriver
 			{
 				Socket?.Close();
 				CreateSocket();
+				if (_sendLifetime?.IsClosed == true)
+				{
+					AbortTransport();
+					return S7Consts.errTCPNotConnected;
+				}
 				TCPConnect(); // First stage : TCP Connection
 				if (_LastError == 0)
 				{
@@ -1127,11 +1179,12 @@ namespace S7CommPlusDriver
 			Socket?.SetTimeouts(receiveTimeoutMilliseconds, sendTimeoutMilliseconds);
 		}
 
+		/// <summary>Whether the captured transport is connected and send admission remains open.</summary>
 		public bool Connected
 		{
 			get
 			{
-				return (Socket != null) && (Socket.Connected);
+				return _sendLifetime?.IsClosed != true && Volatile.Read(ref Socket)?.Connected == true;
 			}
 		}
 		#endregion

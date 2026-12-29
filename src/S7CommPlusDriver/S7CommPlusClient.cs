@@ -2,6 +2,7 @@
 // cancellation is marked in the options so its worker thread cannot write the observed server certificate later.
 // Changed 2026-12-21 for 6.11.0-h1.3 (SCD-516): session-bound operations, transport retirement and raw scalar write evidence.
 // Changed 2026-12-23 for 6.11.0-h1.4 (SCD-506): a value that cannot be decoded fails only its own item of a read.
+// Changed 2026-12-29 for 6.11.0-h1.6 (SCD-516): HMI access metadata, from the retained catalog and fresh on an existing session.
 using Microsoft.Extensions.Logging;
 using S7CommPlusDriver.Alarming;
 using S7CommPlusDriver.ClientApi;
@@ -300,6 +301,33 @@ namespace S7CommPlusDriver
             {
                 var symbolCatalog = GetOrCreateSymbolCatalog(session);
                 return ResolveTagsBySymbols(symbolCatalog, requestedSymbols);
+            }, _options.BrowseTimeout, cancellationToken);
+        }
+
+        /// <summary>Returns effective HMI permission metadata for symbols from the retained PLC type-information catalog.</summary>
+        /// <param name="symbols">Case-sensitive symbol paths, optionally including primitive-array indices.</param>
+        /// <param name="cancellationToken">Cancels waiting for the client operation.</param>
+        /// <returns>Metadata for resolved paths; absent paths are omitted.</returns>
+        public Task<IReadOnlyDictionary<string, S7CommPlusSymbolAccess>> GetSymbolAccessBySymbolsAsync(
+            IEnumerable<string> symbols, CancellationToken cancellationToken = default)
+        {
+            var requestedSymbols = NormalizeRequestedSymbols(symbols);
+            return ExecuteReadOperationAsync("GetSymbolAccessBySymbols", session =>
+            {
+                var catalog = GetOrCreateSymbolCatalog(session);
+                var result = new Dictionary<string, S7CommPlusSymbolAccess>(StringComparer.Ordinal);
+                foreach (var path in requestedSymbols)
+                {
+                    if (catalog.TryGetValue(path, out var info))
+                    {
+                        result[path] = new S7CommPlusSymbolAccess(info.HmiVisible, info.HmiAccessible, info.HmiWritable);
+                        continue;
+                    }
+                    var index = path.LastIndexOf('[');
+                    if (index > 0 && catalog.TryGetValue(path[..index], out info))
+                        result[path] = new S7CommPlusSymbolAccess(info.HmiVisible, info.HmiAccessible, info.HmiWritable);
+                }
+                return (IReadOnlyDictionary<string, S7CommPlusSymbolAccess>)result;
             }, _options.BrowseTimeout, cancellationToken);
         }
 
@@ -760,6 +788,45 @@ namespace S7CommPlusDriver
             PhysicalSessionId expected, CancellationToken cancellationToken = default)
         {
             return BeginConnectedOperation("GetCpuState", expected, GetCpuState, cancellationToken);
+        }
+
+        /// <summary>
+        /// Starts an uncached check of one retained tag and its HMI permissions on the expected connection. Never reconnects.
+        /// </summary>
+        /// <param name="tag">Resolved scalar tag; its name, address, datatype and checksum must still match the PLC.</param>
+        /// <param name="expected">Identity of the required physical session.</param>
+        /// <param name="cancellationToken">Cancels the caller's wait and prevents further exchanges.</param>
+        /// <returns>
+        /// The observation for this read. A refusal is a normal result and leaves the session usable. A timeout, a cancellation after
+        /// dispatch or a failed exchange faults the result and the connection. The operation timeout covers all exchanges together.
+        /// The evidence is a snapshot: a PLC download can still happen before a following write.
+        /// </returns>
+        public S7CommPlusPhysicalOperation<S7CommPlusFreshSymbolAccess> BeginConnectedSymbolAccess(
+            PlcTag tag, PhysicalSessionId expected, CancellationToken cancellationToken = default)
+        {
+            const string operation = "GetFreshSymbolAccess";
+            ValidateConnectedTag(tag);
+            var budget = _operationTimeout.Value ?? _options.RequestTimeout;
+            return BeginConnectedOperation(operation, expected, (session, workerToken) =>
+            {
+                if (session is not IS7CommPlusFreshAccessSession fresh)
+                    return new S7CommPlusFreshSymbolAccess(S7CommPlusFreshAccessStatus.NotSupported, false, false, false,
+                        Array.Empty<ushort>(), 0, 0, TimeSpan.Zero);
+                try
+                {
+                    return fresh.ReadFreshSymbolAccess(tag, budget, workerToken);
+                }
+                catch (S7CommPlusFreshAccessException error) when (error.ErrorCode == S7Consts.errCliJobTimeout)
+                {
+                    throw new S7CommPlusTimeoutException(operation, Endpoint, error.ErrorCode, $"{operation} timed out after {budget}.", error);
+                }
+                catch (S7CommPlusFreshAccessException error)
+                {
+                    // Always transient: a broken exchange must retire the session whatever the error code is.
+                    throw new S7CommPlusConnectionException(operation, Endpoint, error.ErrorCode, true,
+                        $"{operation} failed for PLC {Endpoint}: {S7Client.ErrorText(error.ErrorCode)}.", error);
+                }
+            }, cancellationToken);
         }
 
         /// <summary>Runs the existing CPU metadata read on the selected protocol session.</summary>
@@ -2234,6 +2301,19 @@ namespace S7CommPlusDriver
         /// <returns>The immediately available observation.</returns>
         private S7CommPlusPhysicalOperation<T> BeginConnectedOperation<T>(
             string operation, PhysicalSessionId expected, Func<IS7CommPlusSession, T> operationFunc,
+            CancellationToken cancellationToken, bool requiresWrite = false) =>
+            BeginConnectedOperation(operation, expected, (session, _) => operationFunc(session), cancellationToken, requiresWrite);
+
+        /// <summary>Creates the observation for work that checks for retirement between its exchanges.</summary>
+        /// <typeparam name="T">The operation result type.</typeparam>
+        /// <param name="operation">Name used in errors and diagnostics.</param>
+        /// <param name="expected">Identity required for admission and dispatch.</param>
+        /// <param name="operationFunc">Work on the admitted session; its token ends with the caller's wait.</param>
+        /// <param name="cancellationToken">Cancels admission or the caller's response wait.</param>
+        /// <param name="requiresWrite">Whether the operation requires local write permission.</param>
+        /// <returns>The immediately available observation.</returns>
+        private S7CommPlusPhysicalOperation<T> BeginConnectedOperation<T>(
+            string operation, PhysicalSessionId expected, Func<IS7CommPlusSession, CancellationToken, T> operationFunc,
             CancellationToken cancellationToken, bool requiresWrite = false)
         {
             if (expected == null)
@@ -2257,7 +2337,7 @@ namespace S7CommPlusDriver
         /// <returns>A task that finishes after publishing the worker's retirement.</returns>
         private async Task RunConnectedOperationAsync<T>(
             S7CommPlusPhysicalOperation<T> observation, string operation, PhysicalSessionId expected,
-            Func<IS7CommPlusSession, T> operationFunc, TimeSpan timeout, CancellationToken cancellationToken,
+            Func<IS7CommPlusSession, CancellationToken, T> operationFunc, TimeSpan timeout, CancellationToken cancellationToken,
             bool requiresWrite)
         {
             bool gateHeld = false;
@@ -2286,7 +2366,7 @@ namespace S7CommPlusDriver
                     {
                         if (previousTimeout != timeoutMilliseconds)
                             session.SetRequestTimeout(timeoutMilliseconds);
-                        return operationFunc(session);
+                        return operationFunc(session, dispatchCancellation.Token);
                     }
                     finally
                     {

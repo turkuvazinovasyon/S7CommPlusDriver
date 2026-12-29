@@ -19,6 +19,7 @@
  * written attempt-scoped (BeginServerCertificateAttempt / Complete...).
  * Changed 2026-12-21 for 6.11.0-h1.3: permanent send shutdown and scalar response evidence.
  * Changed 2026-12-23 for 6.11.0-h1.4: multidimensional Bool arrays pad their access IDs like BBOOL arrays.
+ * Changed 2026-12-29 for 6.11.0-h1.6 (SCD-516): address helpers are static for the uncached permission read.
  /****************************************************************************/
 #endregion
 
@@ -2253,7 +2254,7 @@ namespace S7CommPlusDriver
         /// <param name="symbol">plc tag symbol</param>
         /// <returns>The first level of the symbol string</returns>
         /// <exception cref="Exception">Symbol syntax error</exception>
-        private string parseSymbolLevel(ref string symbol)
+        internal static string parseSymbolLevel(ref string symbol)
         {
             if (symbol.StartsWith("\""))
             {
@@ -2314,7 +2315,7 @@ namespace S7CommPlusDriver
         /// <param name="varType">Var type that holds the dim info</param>
         /// <param name="varInfo">used to build access sequence</param>
         /// <exception cref="Exception">Symbol syntax error</exception>
-        private void calcAccessSeqFor1DimArray(ref string symbol, PVartypeListElement varType, VarInfo varInfo)
+        internal static void calcAccessSeqFor1DimArray(ref string symbol, PVartypeListElement varType, VarInfo varInfo)
         {
             Match m = DriverRegex.SingleDimensionArrayIndex().Match(symbol);
             if (!m.Success) throw new ArgumentException("Expected a one-dimensional array index such as '[1]'.", nameof(symbol));
@@ -2345,7 +2346,7 @@ namespace S7CommPlusDriver
         /// <param name="varType">Var type that holds the dim info</param>
         /// <param name="varInfo">used to build access sequence</param>
         /// <exception cref="Exception">Symbol syntax error</exception>
-        private void calcAccessSeqForMDimArray(ref string symbol, PVartypeListElement varType, VarInfo varInfo)
+        internal static void calcAccessSeqForMDimArray(ref string symbol, PVartypeListElement varType, VarInfo varInfo)
         {
             // FbArray/StructMDim report IsMDim() even when only one dimension is declared, so a
             // single index (for example "[1]" for Array[1..3] of FB) must be accepted here. The
@@ -2922,7 +2923,7 @@ namespace S7CommPlusDriver
             }
         }
 
-        private static void AddSymbolCrcSegment(VarInfo varInfo, string levelName, PVartypeListElement varType)
+        internal static void AddSymbolCrcSegment(VarInfo varInfo, string levelName, PVartypeListElement varType)
         {
             if (varInfo.SymbolCrcPath == null)
             {
@@ -2942,7 +2943,7 @@ namespace S7CommPlusDriver
             }
         }
 
-        private static ItemAddress CreateItemAddress(VarInfo varInfo)
+        internal static ItemAddress CreateItemAddress(VarInfo varInfo)
         {
             var address = new ItemAddress(varInfo.AccessSequence);
             address.SymbolCrc = varInfo.ContainsIndexedArray

@@ -1,3 +1,4 @@
+// Changed 2026-12-29 for the 2WinScada H1 build (SCD-516, 6.11.0-h1.6).
 // Added 2026-12-21 for the 2WinScada H1 build (SCD-516, 6.11.0-h1.3).
 // Changed 2026-12-24 for 6.11.0-h1.5 (SCD-506): a successful reply may end with the four zero bytes a real PLC sends.
 // SPDX-License-Identifier: LGPL-3.0-or-later
@@ -27,8 +28,9 @@ namespace S7CommPlusDriver
         public bool CompleteFrame { get; internal init; }
 
         /// <summary>Whether the response body decoded fully and ended after its last field or after the known zero fill.</summary>
-        /// <remarks>A real S7-1200 ends a successful reply with exactly four zero bytes after the integrity ID. Only that
-        /// shape (return value zero, no item errors, integrity ID present) may carry the fill; any other rest is refused.</remarks>
+        /// <remarks>A real S7-1200 ends a successful reply and a refused item reply with exactly four zero bytes after the integrity
+        /// ID. Only those two shapes (return value zero with no item errors, or a nonzero return value with valid item errors;
+        /// integrity ID present) may carry the fill; any other rest is refused.</remarks>
         public bool DeserializeSucceeded { get; private set; }
 
         /// <summary>Whether the sparse item list contained its zero-index end marker.</summary>
@@ -107,7 +109,10 @@ namespace S7CommPlusDriver
                     ResponseIntegrityId = ReadWriteUInt32(pdu);
 
                 DeserializeSucceeded = pdu.Position == pdu.Length
-                    || returnValue == 0 && errors.Count == 0 && ExpectedIntegrityId.HasValue && IsZeroFill(pdu);
+                    || ExpectedIntegrityId.HasValue
+                        && (returnValue == 0 && errors.Count == 0
+                            || returnValue != 0 && errors.Count > 0 && validItems)
+                        && IsZeroFill(pdu);
             }
             catch (InvalidDataException)
             {

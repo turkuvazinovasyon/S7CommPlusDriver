@@ -13,6 +13,8 @@
  *
  * Changed 2026-12-23 for 6.11.0-h1.4 (SCD-506): multidimensional Bool arrays
  * pad their access IDs like BBOOL arrays.
+ * Changed 2026-12-29 for 6.11.0-h1.6 (SCD-516): effective HMI write permission
+ * and raw attribute flags; missing member metadata refuses access.
  /****************************************************************************/
 #endregion
 
@@ -22,6 +24,12 @@ using S7CommPlusDriver.Internal;
 
 namespace S7CommPlusDriver
 {
+    /// <summary>Effective Siemens HMI visibility and access flags for one symbol path.</summary>
+    /// <param name="HmiVisible">Whether the symbol and all parents are visible in HMI engineering.</param>
+    /// <param name="HmiAccessible">Whether the symbol and all parents permit HMI/OPC UA access.</param>
+    /// <param name="HmiWritable">Whether the symbol and all parents permit HMI writes.</param>
+    public sealed record S7CommPlusSymbolAccess(bool HmiVisible, bool HmiAccessible, bool HmiWritable);
+
     internal class Browser
     {
         readonly bool m_expandPrimitiveArrayElements;
@@ -83,7 +91,8 @@ namespace S7CommPlusDriver
                         new List<S7CommPlusSymbolCrc.PathSegment>(),
                         containsIndexedArray: false,
                         parentHmiVisible: true,
-                        parentHmiAccessible: true);
+                        parentHmiAccessible: true,
+                        parentHmiWritable: true);
                 }
             }
         }
@@ -101,6 +110,7 @@ namespace S7CommPlusDriver
         /// <param name="containsIndexedArray">Whether the path contains an array element selected by an index.</param>
         /// <param name="parentHmiVisible">Whether every containing member is visible to HMI engineering.</param>
         /// <param name="parentHmiAccessible">Whether every containing member permits HMI access.</param>
+        /// <param name="parentHmiWritable">Whether every containing member permits HMI writes.</param>
         /// <param name="fbRetainOffset">The accumulated retain-section offset of containing FB instances.</param>
         /// <param name="fbVolatileOffset">The accumulated volatile-section offset of containing FB instances.</param>
         private void AddFlatSubnodes(
@@ -113,11 +123,17 @@ namespace S7CommPlusDriver
             bool containsIndexedArray,
             bool parentHmiVisible,
             bool parentHmiAccessible,
+            bool parentHmiWritable,
             uint fbRetainOffset = 0,
             uint fbVolatileOffset = 0)
         {
-            var hmiVisible = parentHmiVisible && (node.Vte?.GetAttributeFlagHmiVisible() ?? true);
-            var hmiAccessible = parentHmiAccessible && (node.Vte?.GetAttributeFlagHmiAccessible() ?? true);
+            var hasMemberPermissionMetadata = node.NodeType == eNodeType.Root || node.Vte is not null;
+            var hmiVisible = parentHmiVisible && hasMemberPermissionMetadata
+                && (node.NodeType == eNodeType.Root || node.Vte!.GetAttributeFlagHmiVisible());
+            var hmiAccessible = parentHmiAccessible && hasMemberPermissionMetadata
+                && (node.NodeType == eNodeType.Root || node.Vte!.GetAttributeFlagHmiAccessible());
+            var hmiWritable = parentHmiWritable && hasMemberPermissionMetadata
+                && (node.NodeType == eNodeType.Root || !node.Vte!.GetAttributeFlagHmiReadonly());
             containsIndexedArray = containsIndexedArray || node.NodeType == eNodeType.Array || node.NodeType == eNodeType.StructArray;
             var nextCrcPath = crcPath;
             if (node.Vte?.OffsetInfoType is POffsetInfoType_FbSfb fb)
@@ -183,6 +199,8 @@ namespace S7CommPlusDriver
                         // flags also include every containing structure/array, matching TIA and AGLink behavior.
                         HmiVisible = hmiVisible,
                         HmiAccessible = hmiAccessible,
+                        HmiWritable = hmiWritable,
+                        RawAttributeFlags = node.Vte?.AttributeFlags,
                         ArrayElementCount = GetArrayElementCount(node),
                         ArrayDimensions = GetArrayDimensions(node),
                         ContainsIndexedArray = containsIndexedArray,
@@ -275,6 +293,7 @@ namespace S7CommPlusDriver
                             containsIndexedArray,
                             hmiVisible,
                             hmiAccessible,
+                            hmiWritable,
                             fbRetainOffset,
                             fbVolatileOffset);
                     }
@@ -290,6 +309,7 @@ namespace S7CommPlusDriver
                             containsIndexedArray,
                             hmiVisible,
                             hmiAccessible,
+                            hmiWritable,
                             fbRetainOffset,
                             fbVolatileOffset);
                     }
@@ -909,6 +929,9 @@ namespace S7CommPlusDriver
         /// <summary>Gets the symbolic PLC name represented by this browse item.</summary>
         public string Name;
 
+        /// <summary>Gets the raw VTE attribute flags for this member, or <see langword="null"/> when unavailable.</summary>
+        public UInt16? RawAttributeFlags;
+
         /// <summary>Gets the low-level access sequence resolved while browsing the PLC type information.</summary>
         public string AccessSequence;
 
@@ -939,6 +962,9 @@ namespace S7CommPlusDriver
         /// Gets whether TIA permits HMI, OPC UA, or web-server access through the symbol's complete containing-member path.
         /// </summary>
         public bool HmiAccessible = true; // TIA "Accessible from HMI/OPC UA/Web server" attribute.
+
+        /// <summary>Gets whether TIA permits writes through the complete containing-member path.</summary>
+        public bool HmiWritable = true;
 
         /// <summary>
         /// Gets the total primitive element count when this item represents an aggregate array, or zero for a scalar or

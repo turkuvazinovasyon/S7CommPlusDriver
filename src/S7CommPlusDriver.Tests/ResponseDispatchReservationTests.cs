@@ -1,3 +1,4 @@
+// Changed 2026-12-29 for the 2WinScada H1 build (SCD-516, 6.11.0-h1.6).
 using System;
 using System.Reflection;
 using System.Threading;
@@ -30,7 +31,7 @@ namespace S7CommPlusDriver.Tests
                     started.Set();
                     failure = Record.Exception(() => method.Invoke(session, raw
                         ? new object[] { new byte[] { 0x31 }, 1, ProtocolVersion.V2, 100 }
-                        : new object[] { new GetMultiVariablesRequest(ProtocolVersion.V2), 100 }));
+                        : new object[] { new GetMultiVariablesRequest(ProtocolVersion.V2), 100, false }));
                     completed.Set();
                 }) { IsBackground = true };
                 worker.Start();

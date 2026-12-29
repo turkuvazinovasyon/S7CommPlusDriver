@@ -1,3 +1,4 @@
+// Changed 2026-12-29 for the 2WinScada H1 build (SCD-516, 6.11.0-h1.6).
 using System;
 using System.Reflection;
 using Xunit;
@@ -59,6 +60,30 @@ namespace S7CommPlusDriver.Tests
             Assert.False(info.ContainsIndexedArray);
         }
 
+        // SCD-506 h1.4: Bool (1) and BBOOL (40) share the padded innermost dimension; Int (5) does not.
+        [Theory]
+        [InlineData(1u, "8A0E0001.F.9")]
+        [InlineData(40u, "8A0E0001.F.9")]
+        [InlineData(5u, "8A0E0001.F.4")]
+        public void BoolElementIndexPadsTheInnermostDimension(uint softdatatype, string expectedAddress)
+        {
+            var info = new VarInfo { AccessSequence = "8A0E0001.F" };
+            // Declaration: Array[0..1, 0..2].
+            var variable = new PVartypeListElement
+            {
+                OffsetInfoType = new POffsetInfoType_ArrayMDim
+                {
+                    MdimArrayElementCount = new uint[] { 3, 2, 0, 0, 0, 0 },
+                    MdimArrayLowerBounds = new[] { 0, 0, 0, 0, 0, 0 },
+                },
+                Softdatatype = softdatatype,
+            };
+
+            ParseIndex(new object[] { "[1,1]", variable, info });
+
+            Assert.Equal(expectedAddress, info.AccessSequence);
+        }
+
         private static PVartypeListElement CreateVariable(bool fbArray, bool twoDimensions)
         {
             var counts = new uint[] { 3, twoDimensions ? 2u : 0u, 0, 0, 0, 0 };
@@ -75,10 +100,9 @@ namespace S7CommPlusDriver.Tests
 
         private static void ParseIndex(object[] arguments)
         {
-            var session = new S7CommPlusProtocolSession();
             typeof(S7CommPlusProtocolSession)
-                .GetMethod("calcAccessSeqForMDimArray", BindingFlags.Instance | BindingFlags.NonPublic)!
-                .Invoke(session, arguments);
+                .GetMethod("calcAccessSeqForMDimArray", BindingFlags.Static | BindingFlags.NonPublic)!
+                .Invoke(null, arguments);
         }
     }
 }

@@ -1,3 +1,4 @@
+// Changed 2026-12-29 for the 2WinScada H1 build (SCD-516, 6.11.0-h1.6).
 using S7CommPlusDriver.Internal;
 using S7CommPlusDriver.ClientApi;
 using System.Linq;
@@ -37,19 +38,48 @@ namespace S7CommPlusDriver.Tests
             Assert.False(isAggregate);
         }
 
-        [Fact]
-        public void PackedBooleanArrayAccessIdsExcludeAlignmentGaps()
+        [Theory]
+        [InlineData(Softdatatype.S7COMMP_SOFTDATATYPE_BOOL)]
+        [InlineData(Softdatatype.S7COMMP_SOFTDATATYPE_BBOOL)]
+        public void PackedBooleanArrayAccessIdsExcludeAlignmentGaps(uint datatype)
         {
             var variable = CreateVariable(new POffsetInfoType_ArrayMDim
             {
                 ArrayElementCount = 10,
                 MdimArrayElementCount = new uint[] { 5, 2, 0, 0, 0, 0 },
             });
-            variable.Softdatatype = Softdatatype.S7COMMP_SOFTDATATYPE_BBOOL;
+            variable.Softdatatype = datatype;
 
             var accessIds = S7CommPlusProtocolSession.GetAggregateArrayElementAccessIds(variable);
 
             Assert.Equal(new uint[] { 0, 1, 2, 3, 4, 8, 9, 10, 11, 12 }, accessIds);
+        }
+
+        // SCD-506 h1.4: both aggregate resolvers (type information and browse metadata) pad Bool (1) like BBOOL (40).
+        [Theory]
+        [InlineData(1u, new uint[] { 0, 1, 2, 8, 9, 10 })]
+        [InlineData(40u, new uint[] { 0, 1, 2, 8, 9, 10 })]
+        [InlineData(5u, new uint[] { 0, 1, 2, 3, 4, 5 })]
+        public void BoolAggregateAccessIdsPadTheInnermostDimension(uint softdatatype, uint[] expected)
+        {
+            var variable = CreateVariable(new POffsetInfoType_ArrayMDim
+            {
+                ArrayElementCount = 6,
+                MdimArrayElementCount = new uint[] { 3, 2, 0, 0, 0, 0 },
+            });
+            variable.Softdatatype = softdatatype;
+            var browsed = new VarInfo
+            {
+                Softdatatype = softdatatype,
+                ArrayElementCount = 6,
+                ArrayDimensions = new[] { new S7CommPlusArrayDimension(0, 2), new S7CommPlusArrayDimension(0, 3) },
+            };
+            var fromBrowse = typeof(S7CommPlusProtocolSession).GetMethod("GetAggregateArrayElementAccessIds",
+                System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic, null, new[] { typeof(VarInfo) }, null)!;
+
+            Assert.Multiple(
+                () => Assert.Equal(expected, S7CommPlusProtocolSession.GetAggregateArrayElementAccessIds(variable)),
+                () => Assert.Equal(expected, (System.Collections.Generic.IReadOnlyList<uint>)fromBrowse.Invoke(null, new object[] { browsed })!));
         }
 
         [Fact]

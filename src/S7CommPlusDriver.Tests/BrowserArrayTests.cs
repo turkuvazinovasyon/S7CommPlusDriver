@@ -1,3 +1,4 @@
+// Changed 2026-12-29 for the 2WinScada H1 build (SCD-516, 6.11.0-h1.6).
 using S7CommPlusDriver.Internal;
 using S7CommPlusDriver.ClientApi;
 using System;
@@ -78,6 +79,7 @@ namespace S7CommPlusDriver.Tests
             Assert.Equal(7, dimension.UpperBound);
             Assert.True(variable.HmiVisible);
             Assert.True(variable.HmiAccessible);
+            Assert.True(variable.HmiWritable);
             Assert.Equal(
                 S7CommPlusSymbolCrc.ComputeArrayItemCrc("Payload", Softdatatype.S7COMMP_SOFTDATATYPE_BYTE, 5),
                 variable.SymbolCrc);
@@ -108,6 +110,30 @@ namespace S7CommPlusDriver.Tests
                 Assert.Empty(variable.ArrayDimensions);
                 Assert.Equal(0U, variable.SymbolCrc);
             });
+        }
+
+        // SCD-506 h1.4: Bool (1) and BBOOL (40) share the padded innermost dimension; Int (5) does not.
+        [Theory]
+        [InlineData(1u, new uint[] { 0, 1, 2, 8, 9, 10 })]
+        [InlineData(40u, new uint[] { 0, 1, 2, 8, 9, 10 })]
+        [InlineData(5u, new uint[] { 0, 1, 2, 3, 4, 5 })]
+        public void ExpandedMultidimensionalBoolArrayPadsTheInnermostDimension(uint softdatatype, uint[] expected)
+        {
+            var browser = CreateBrowser(
+                expandPrimitiveArrayElements: true,
+                "Matrix",
+                softdatatype,
+                new POffsetInfoType_ArrayMDim
+                {
+                    ArrayElementCount = 6,
+                    MdimArrayLowerBounds = new[] { 0, 0, 0, 0, 0, 0 },
+                    MdimArrayElementCount = new uint[] { 3, 2, 0, 0, 0, 0 },
+                });
+
+            var variables = browser.GetVarInfoList();
+
+            Assert.Equal(expected, variables.Select(variable =>
+                System.Convert.ToUInt32(variable.AccessSequence.Substring(variable.AccessSequence.LastIndexOf('.') + 1), 16)));
         }
 
         [Fact]
@@ -319,6 +345,29 @@ namespace S7CommPlusDriver.Tests
             Assert.Equal("Axes.State.DdiAvailable", variable.Name);
             Assert.False(variable.HmiVisible);
             Assert.False(variable.HmiAccessible);
+        }
+
+        [Fact]
+        public void ReadonlyMemberIsNotWritableWhileVisibilityAndAccessibilityRemainInherited()
+        {
+            const uint rootTypeRelationId = 100;
+            const uint readonlyTypeRelationId = 200;
+            var rootType = CreateTypeObject(rootTypeRelationId, "State", Softdatatype.S7COMMP_SOFTDATATYPE_STRUCT,
+                new POffsetInfoType_Struct { RelationId = readonlyTypeRelationId }, attributeFlags: 0x0A00);
+            // The readonly bit is decoded by GetAttributeFlagHmiReadonly; this also checks parent permission propagation.
+            var readonlyType = CreateTypeObject(readonlyTypeRelationId, "Command", Softdatatype.S7COMMP_SOFTDATATYPE_BOOL,
+                new POffsetInfoType_Std(), attributeFlags: 0x0E00);
+
+            var browser = new Browser(expandPrimitiveArrayElements: false);
+            browser.AddBlockNode(eNodeType.Root, "Axes", 0x8A0E0001, rootTypeRelationId);
+            browser.SetTypeInfoContainerObjects(new List<PObject> { rootType, readonlyType });
+            browser.BuildTree();
+            browser.BuildFlatList();
+
+            var variable = Assert.Single(browser.GetVarInfoList());
+            Assert.True(variable.HmiVisible);
+            Assert.True(variable.HmiAccessible);
+            Assert.False(variable.HmiWritable);
         }
 
         [Theory]
